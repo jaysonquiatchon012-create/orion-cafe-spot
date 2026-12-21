@@ -3,8 +3,11 @@ services:
     name: orion-cafe-spot
     runtime: docker
     plan: free
+    autoDeploy: false
     healthCheckPath: /up
     envVars:
+      - key: APP_NAME
+        value: ORION CAFE SPOT
       - key: APP_ENV
         value: production
       - key: APP_DEBUG
@@ -13,29 +16,27 @@ services:
         generateValue: true
       - key: APP_URL
         sync: false
-      - key: DB_URL
-        sync: false
-      - key: ORION_BOOTSTRAP_ADMIN_EMAIL
-        sync: false
-      - key: ORION_BOOTSTRAP_ADMIN_NAME
-        sync: false
-      - key: ORION_BOOTSTRAP_ADMIN_PASSWORD
-        sync: false
-      - key: ORION_WIFI_SSID
-        sync: false
-      - key: ORION_WIFI_PASSWORD
-        sync: false
-      - key: GOOGLE_WALLET_ISSUER_ID
-        sync: false
-      - key: GOOGLE_WALLET_CLASS_ID
-        sync: false
-      - key: GOOGLE_WALLET_SERVICE_ACCOUNT_JSON_BASE64
-        sync: false
       - key: DB_CONNECTION
         value: pgsql
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        value: "5432"
+      - key: DB_DATABASE
+        sync: false
+      - key: DB_USERNAME
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_SSLMODE
+        value: require
       - key: SESSION_DRIVER
-        value: file
+        value: database
       - key: CACHE_STORE
-        value: file
+        value: database
+      - key: QUEUE_CONNECTION
+        value: database
+      - key: FILESYSTEM_DISK
+        value: local
       - key: LOG_CHANNEL
         value: stderr
