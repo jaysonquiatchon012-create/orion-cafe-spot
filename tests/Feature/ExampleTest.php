@@ -262,6 +262,32 @@ class ExampleTest extends TestCase
             &&isset($request['Messages'][0]['HTMLPart'],$request['Messages'][0]['TextPart']));
     }
 
+    public function test_welcome_processing_and_mailjet_acceptance_logs_share_only_the_notification_event_id(): void
+    {
+        config([
+            'app.env'=>'production',
+            'queue.default'=>'sync',
+            'mail.default'=>'mailjet',
+            'mail.mailers.mailjet.api_key'=>'test-primary-key',
+            'mail.mailers.mailjet.secret_key'=>'test-secret-key',
+        ]);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
+        \Illuminate\Support\Facades\Log::spy();
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava',null,null,73));
+
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with(
+            'Customer lifecycle email processing started after transaction commit.',
+            \Mockery::on(fn($context)=>$context['notification_event_id']===73&&$context['notification_type']==='welcome'&&$context['mail_default']==='mailjet'&&$context['queue_default']==='sync'&&$context['transport_class']===\App\Mail\Transport\MailjetApiTransport::class),
+        )->once();
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet HTTPS API request starting.',['notification_event_id'=>73])->once();
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet HTTP response received.',['notification_event_id'=>73,'http_status'=>200])->once();
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet API accepted the message.',['notification_event_id'=>73,'http_status'=>200])->once();
+        Http::assertSent(fn($request)=>$request['Messages'][0]['To'][0]['Email']==='customer@example.com'
+            &&! array_key_exists('X-Orion-Notification-Event-ID',$request['Messages'][0]));
+    }
+
     public function test_mailjet_api_transport_rejects_failed_http_and_api_responses(): void
     {
         config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
@@ -309,15 +335,20 @@ class ExampleTest extends TestCase
         ]);
         \Illuminate\Support\Facades\Mail::purge('mailjet');
         Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['ErrorMessage'=>'Unauthorized'],401)]);
-        \Illuminate\Support\Facades\Log::shouldReceive('error')->once()->with(
-            'Customer email delivery failed after Mailjet API retries.',
-            \Mockery::on(fn($context)=>$context['notification_type']==='welcome'&&$context['exception']===\Symfony\Component\Mailer\Exception\TransportException::class),
-        );
+        \Illuminate\Support\Facades\Log::spy();
 
         $mailable=(new CustomerLifecycleMail('welcome','Ava'))->to('customer@example.com');
         $result=$mailable->send(\Illuminate\Support\Facades\Mail::mailer('mailjet'));
 
         $this->assertNull($result);
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('error')->with(
+            'Mailjet API request failed.',
+            \Mockery::on(fn($context)=>$context['error_category']==='http_error'&&$context['http_status']===401),
+        )->once();
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('error')->with(
+            'Customer lifecycle email processing failed.',
+            \Mockery::on(fn($context)=>$context['notification_type']==='welcome'&&$context['error_category']==='http_error'&&$context['http_status']===401),
+        )->once();
     }
 
     public function test_customer_can_register_with_required_email_and_receive_private_card_access(): void
@@ -327,7 +358,8 @@ class ExampleTest extends TestCase
         $response=$this->post('/join',['first_name'=>'Ava','last_name'=>'Santos','birthday'=>'2002-03-04','email'=>'Ava.Santos@example.com','registration_key'=>$form->viewData('formKey')]);
         $response->assertRedirect();
         $customer=\App\Models\Customer::where('customer_code','like','ORN-%')->firstOrFail();
-        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='welcome'&&$mail->firstName==='Ava');
+        $eventId=DB::table('customer_email_notifications')->where('event_key','welcome:'.$customer->id)->value('id');
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='welcome'&&$mail->firstName==='Ava'&&$mail->notificationEventId===(int)$eventId);
         $this->assertDatabaseHas('customer_email_notifications',['customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome']);
         $this->assertNotSame($customer->qr_token_hash,$customer->card_access_token_hash);
         $this->assertSame('ava.santos@example.com',$customer->email);

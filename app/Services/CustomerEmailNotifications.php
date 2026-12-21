@@ -32,8 +32,12 @@ class CustomerEmailNotifications
             return false;
         }
 
+        $notificationEventId = (int) DB::table('customer_email_notifications')
+            ->where('event_key', $eventKey)
+            ->value('id');
+
         Mail::to($customer->email)->queue(
-            new CustomerLifecycleMail($type, (string) $customer->first_name, $stampCount, $rewardName)
+            new CustomerLifecycleMail($type, (string) $customer->first_name, $stampCount, $rewardName, $notificationEventId)
         );
 
         return true;
