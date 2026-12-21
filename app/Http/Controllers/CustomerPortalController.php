@@ -5,6 +5,7 @@ use App\Models\Customer;
 use App\Models\Feedback;
 use App\Models\StampCycle;
 use App\Services\GoogleWalletService;
+use App\Services\CustomerEmailNotifications;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -16,20 +17,32 @@ class CustomerPortalController extends Controller
     public function registrationForm(Request $request){$request->session()->put('customer_registration_key',Str::random(40));return view('customer.register',['formKey'=>$request->session()->get('customer_registration_key')]);}
     public function register(Request $request){
         foreach(['first_name','last_name'] as $field){$value=$request->input($field);if(is_string($value)){$normalized=preg_replace('/\s+/u',' ',$value);if(is_string($normalized))$request->merge([$field=>trim($normalized)]);}}
-        $data=$request->validate(['first_name'=>['required','string','max:60','regex:/^[\pL\pM][\pL\pM .\'-]*$/u'],'last_name'=>['required','string','max:60','regex:/^[\pL\pM][\pL\pM .\'-]*$/u'],'birthday'=>['required','date_format:Y-m-d','before_or_equal:today','after:1900-01-01'],'registration_key'=>['required','string','size:40']]);
+        $email=$request->input('email');
+        if(is_string($email))$request->merge(['email'=>mb_strtolower(trim($email))]);
+        $data=$request->validate([
+            'first_name'=>['required','string','max:60','regex:/^[\pL\pM][\pL\pM .\'-]*$/u'],
+            'last_name'=>['required','string','max:60','regex:/^[\pL\pM][\pL\pM .\'-]*$/u'],
+            'birthday'=>['required','date_format:Y-m-d','before_or_equal:today','after:1900-01-01'],
+            'email'=>['required','string','email:rfc','max:255',function($attribute,$value,$fail){
+                if(Customer::query()->whereRaw('LOWER(TRIM(email)) = ?', [mb_strtolower(trim($value))])->exists())$fail('This email address already has a loyalty card. Please use another email address or ask cafe staff for help.');
+            }],
+            'registration_key'=>['required','string','size:40'],
+        ]);
         $expected=$request->session()->get('customer_registration_key');
         abort_unless($expected && hash_equals($expected,$data['registration_key']),419,'This registration form was already submitted or expired. Please start again.');
         $first=trim(preg_replace('/\s+/u',' ',$data['first_name']));$last=trim(preg_replace('/\s+/u',' ',$data['last_name']));
-        $identity=hash('sha256',mb_strtolower($first).'|'.mb_strtolower($last).'|'.$data['birthday']);
-        $possible=Customer::where('identity_hash',$identity)->exists();
-        if($possible)return back()->withInput()->withErrors(['duplicate'=>'A loyalty card with these details may already exist. To avoid creating a duplicate, use your saved card link or ask cafe staff for help. We cannot recover a lost card automatically.']);
         $request->session()->forget('customer_registration_key');
         $access=bin2hex(random_bytes(32));$qr=bin2hex(random_bytes(32));
-        try{$customer=DB::transaction(function()use($first,$last,$data,$access,$qr,$identity){
+        try{$customer=DB::transaction(function()use($first,$last,$data,$access,$qr){
             do{$code='ORN-'.Str::upper(Str::random(7));}while(Customer::where('customer_code',$code)->exists());
-            $c=Customer::create(['customer_code'=>$code,'first_name'=>$first,'last_name'=>$last,'full_name'=>$first.' '.$last,'birthday'=>$data['birthday'],'identity_hash'=>$identity,'account_status'=>'active','active_stamps'=>0,'cycle_number'=>1,'qr_secret'=>$qr,'qr_token_hash'=>hash('sha256',$qr),'card_access_token_hash'=>hash('sha256',$access)]);
-            $c->cycles()->create(['cycle_number'=>1,'active_stamp_count'=>0,'started_at'=>now(),'status'=>'active']);return $c;
-        });}catch(\Illuminate\Database\QueryException $e){if(in_array($e->getCode(),['23000','23505'],true))return back()->withInput()->withErrors(['duplicate'=>'A loyalty card with these details may already exist. Please use your saved card link or ask cafe staff for help.']);throw $e;}
+            $c=Customer::create(['customer_code'=>$code,'first_name'=>$first,'last_name'=>$last,'full_name'=>$first.' '.$last,'birthday'=>$data['birthday'],'email'=>$data['email'],'account_status'=>'active','active_stamps'=>0,'cycle_number'=>1,'qr_secret'=>$qr,'qr_token_hash'=>hash('sha256',$qr),'card_access_token_hash'=>hash('sha256',$access)]);
+            $c->cycles()->create(['cycle_number'=>1,'active_stamp_count'=>0,'started_at'=>now(),'status'=>'active']);
+            app(CustomerEmailNotifications::class)->queueOnce($c,'welcome:'.$c->id,'welcome');
+            return $c;
+        });}catch(\Illuminate\Database\QueryException $e){
+            if(in_array($e->getCode(),['23000','23505'],true)&&Customer::query()->whereRaw('LOWER(TRIM(email)) = ?', [mb_strtolower(trim($data['email']))])->exists())return back()->withInput()->withErrors(['email'=>'This email address already has a loyalty card. Please use another email address or ask cafe staff for help.']);
+            throw $e;
+        }
         return redirect()->route('customer.welcome',['accessToken'=>$access]);
     }
     public function welcome(string $accessToken){$customer=$this->findByAccess($accessToken);return $this->privateView('customer.welcome',['customer'=>$customer,'accessToken'=>$accessToken]);}

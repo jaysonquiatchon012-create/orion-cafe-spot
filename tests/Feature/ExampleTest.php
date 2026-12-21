@@ -3,6 +3,11 @@
 namespace Tests\Feature;
 
 // use Illuminate\Foundation\Testing\RefreshDatabase;
+use App\Mail\CustomerLifecycleMail;
+use App\Services\CustomerEmailNotifications;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 class ExampleTest extends TestCase
@@ -120,13 +125,212 @@ class ExampleTest extends TestCase
         $this->assertSame(2,\App\Models\Reward::count());
     }
 
-    public function test_customer_can_register_with_only_name_and_birthday_and_receive_private_card_access(): void
+    public function test_stamp_notifications_send_for_additions_only_and_unlock_each_reward_once_per_cycle(): void
     {
-        $form=$this->get('/join')->assertOk()->assertSee('First name')->assertSee('Last name')->assertSee('Birthday');
-        $response=$this->post('/join',['first_name'=>'Ava','last_name'=>'Santos','birthday'=>'2002-03-04','registration_key'=>$form->viewData('formKey')]);
+        Mail::fake();
+        $staff=\App\Models\User::factory()->create();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMAIL1','full_name'=>'Stamp Email','first_name'=>'Stamp','email'=>'stamp@example.com','active_stamps'=>4]);
+        $customer->cycles()->create(['cycle_number'=>1,'active_stamp_count'=>4,'started_at'=>now(),'status'=>'active']);
+        $addKey=(string)\Illuminate\Support\Str::uuid();
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>$addKey])->assertOk();
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='stamp_updated'&&$mail->stampCount===5);
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='reward_unlocked'&&$mail->rewardName==='Free Upsize');
+        $this->assertSame(5,$customer->fresh()->active_stamps);
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>$addKey])->assertOk();
+        Mail::assertQueued(CustomerLifecycleMail::class,2);
+        $this->assertDatabaseCount('stamp_transactions',1);
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'void','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
+        Mail::assertQueued(CustomerLifecycleMail::class,2);
+        $customer->update(['active_stamps'=>9]);
+        $customer->cycles()->where('cycle_number',1)->update(['active_stamp_count'=>9]);
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
+        Mail::assertQueued(CustomerLifecycleMail::class,4);
+        $this->assertSame(10,$customer->fresh()->active_stamps);
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='stamp_updated'&&$mail->stampCount===10);
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='reward_unlocked'&&$mail->rewardName==='Free Coffee');
+        $this->assertDatabaseCount('customer_email_notifications',4);
+    }
+
+    public function test_failed_stamp_and_redemption_do_not_queue_mail_and_successful_redemptions_include_reward_name(): void
+    {
+        Mail::fake();
+        $staff=\App\Models\User::factory()->create();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMAIL2','full_name'=>'Reward Email','first_name'=>'Reward','email'=>'reward@example.com','active_stamps'=>10]);
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertUnprocessable();
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee'])->assertUnprocessable();
+        Mail::assertNothingQueued();
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Upsize'])->assertOk();
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='reward_redeemed'&&$mail->rewardName==='Free Upsize');
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee'])->assertOk();
+        Mail::assertQueued(CustomerLifecycleMail::class,2);
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='reward_redeemed'&&$mail->rewardName==='Free Coffee');
+    }
+
+    public function test_queued_lifecycle_mails_require_database_commit_and_retry_safely(): void
+    {
+        $mail=new CustomerLifecycleMail('welcome','Ava');
+        $this->assertInstanceOf(\Illuminate\Contracts\Queue\ShouldQueueAfterCommit::class,$mail);
+        $this->assertSame(3,$mail->tries);
+        $this->assertSame([30,120,300],$mail->backoff);
+        $this->assertSame('emails.customer-lifecycle',$mail->content()->view);
+        $this->assertSame('emails.customer-lifecycle-text',$mail->content()->text);
+    }
+
+    public function test_email_notification_is_removed_and_not_queued_when_its_database_transaction_rolls_back(): void
+    {
+        config(['queue.default'=>'database']);
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMAIL3','full_name'=>'Rollback Email','first_name'=>'Rollback','email'=>'rollback@example.com']);
+        DB::beginTransaction();
+        try {
+            app(CustomerEmailNotifications::class)->queueOnce($customer,'welcome:rollback-test','welcome');
+            $this->assertSame(0,DB::table('jobs')->count());
+            DB::rollBack();
+        } catch (\Throwable $exception) {
+            if (DB::transactionLevel()>1) DB::rollBack();
+            throw $exception;
+        }
+        $this->assertDatabaseMissing('customer_email_notifications',['event_key'=>'welcome:rollback-test']);
+        $this->assertDatabaseCount('jobs',0);
+    }
+
+    public function test_sync_queue_does_not_call_mailjet_before_commit_and_rollback_cancels_delivery(): void
+    {
+        config([
+            'queue.default'=>'sync',
+            'mail.default'=>'mailjet',
+            'mail.mailers.mailjet.api_key'=>'test-primary-key',
+            'mail.mailers.mailjet.secret_key'=>'test-secret-key',
+        ]);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMAIL4','full_name'=>'Sync Email','first_name'=>'Sync','email'=>'sync@example.com']);
+        DB::beginTransaction();
+        app(CustomerEmailNotifications::class)->queueOnce($customer,'welcome:sync-rollback-test','welcome');
+        Http::assertNothingSent();
+        DB::rollBack();
+        Http::assertNothingSent();
+        $this->assertDatabaseMissing('customer_email_notifications',['event_key'=>'welcome:sync-rollback-test']);
+    }
+
+    public function test_sync_queue_processes_a_queued_notification_only_after_commit(): void
+    {
+        config([
+            'queue.default'=>'sync',
+            'mail.mailers.mailjet.api_key'=>'test-primary-key',
+            'mail.mailers.mailjet.secret_key'=>'test-secret-key',
+        ]);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
+        $transactions=app('db.transactions');
+        $transactions->begin('mailjet-sync-test',1);
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->queue(new CustomerLifecycleMail('welcome','Ava'));
+        Http::assertNothingSent();
+        $transactions->commit('mailjet-sync-test',1,0);
+        Http::assertSentCount(1);
+    }
+
+    public function test_registration_email_templates_render_html_and_plain_text_without_sending(): void
+    {
+        $mail=new CustomerLifecycleMail('reward_unlocked','Ava',null,'Free Upsize');
+        $html=$mail->render();
+        $content=$mail->content();
+        $text=view($content->text,$content->with)->render();
+        $this->assertStringContainsString('Free Upsize',$html);
+        $this->assertStringContainsString('Hi Ava,',$text);
+        $this->assertStringContainsString('ORION CAFE SPOT',$text);
+    }
+
+    public function test_mailjet_api_transport_sends_all_four_notification_templates_over_https(): void
+    {
+        config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key','mail.mailers.mailjet.timeout'=>5]);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success','To'=>[['MessageUUID'=>'test-message-id']]]]],200)]);
+
+        foreach ([
+            ['welcome','Ava',null,null,'Welcome to ORION CAFE SPOT'],
+            ['stamp_updated','Ava',5,null,'Your ORION loyalty card was updated'],
+            ['reward_unlocked','Ava',null,'Free Upsize','You unlocked a reward at ORION CAFE SPOT'],
+            ['reward_redeemed','Ava',null,'Free Coffee','Your ORION CAFE SPOT reward was redeemed'],
+        ] as [$type,$name,$count,$reward,$subject]) {
+            \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail($type,$name,$count,$reward));
+        }
+
+        Http::assertSentCount(4);
+        Http::assertSent(fn($request)=>$request->url()==='https://api.mailjet.com/v3.1/send'
+            &&$request->method()==='POST'
+            &&$request->hasHeader('Authorization','Basic '.base64_encode('test-primary-key:test-secret-key'))
+            &&$request['Messages'][0]['To'][0]['Email']==='customer@example.com'
+            &&isset($request['Messages'][0]['HTMLPart'],$request['Messages'][0]['TextPart']));
+    }
+
+    public function test_mailjet_api_transport_rejects_failed_http_and_api_responses(): void
+    {
+        config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['ErrorMessage'=>'Unauthorized'],401)]);
+        try {
+            \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava'));
+            $this->fail('An HTTP authentication failure must fail mail delivery.');
+        } catch (\Symfony\Component\Mailer\Exception\TransportException $exception) {
+            $this->assertStringContainsString('HTTP 401',$exception->getMessage());
+        }
+    }
+
+    public function test_mailjet_api_transport_rejects_mailjet_message_level_errors(): void
+    {
+        config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'error']]],200)]);
+        try {
+            \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava'));
+            $this->fail('A Mailjet API error status must fail mail delivery.');
+        } catch (\Symfony\Component\Mailer\Exception\TransportException $exception) {
+            $this->assertStringContainsString('did not accept',$exception->getMessage());
+        }
+    }
+
+    public function test_mailjet_api_transport_retries_server_errors_then_fails_cleanly(): void
+    {
+        config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::sequence()->pushStatus(503)->pushStatus(503)->pushStatus(503)]);
+        try {
+            \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava'));
+            $this->fail('Repeated server failures must fail mail delivery.');
+        } catch (\Symfony\Component\Mailer\Exception\TransportException $exception) {
+            $this->assertStringContainsString('HTTP 503',$exception->getMessage());
+        }
+        Http::assertSentCount(3);
+    }
+
+    public function test_production_sync_mail_failure_is_logged_without_turning_a_committed_action_into_an_http_failure(): void
+    {
+        config([
+            'app.env'=>'production',
+            'queue.default'=>'sync',
+            'mail.mailers.mailjet.api_key'=>'test-primary-key',
+            'mail.mailers.mailjet.secret_key'=>'test-secret-key',
+        ]);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['ErrorMessage'=>'Unauthorized'],401)]);
+        \Illuminate\Support\Facades\Log::shouldReceive('error')->once()->with(
+            'Customer email delivery failed after Mailjet API retries.',
+            \Mockery::on(fn($context)=>$context['notification_type']==='welcome'&&$context['exception']===\Symfony\Component\Mailer\Exception\TransportException::class),
+        );
+
+        $mailable=(new CustomerLifecycleMail('welcome','Ava'))->to('customer@example.com');
+        $result=$mailable->send(\Illuminate\Support\Facades\Mail::mailer('mailjet'));
+
+        $this->assertNull($result);
+    }
+
+    public function test_customer_can_register_with_required_email_and_receive_private_card_access(): void
+    {
+        Mail::fake();
+        $form=$this->get('/join')->assertOk()->assertSee('First name')->assertSee('Last name')->assertSee('Birthday')->assertSee('Email address');
+        $response=$this->post('/join',['first_name'=>'Ava','last_name'=>'Santos','birthday'=>'2002-03-04','email'=>'Ava.Santos@example.com','registration_key'=>$form->viewData('formKey')]);
         $response->assertRedirect();
         $customer=\App\Models\Customer::where('customer_code','like','ORN-%')->firstOrFail();
+        Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='welcome'&&$mail->firstName==='Ava');
+        $this->assertDatabaseHas('customer_email_notifications',['customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome']);
         $this->assertNotSame($customer->qr_token_hash,$customer->card_access_token_hash);
+        $this->assertSame('ava.santos@example.com',$customer->email);
         $this->assertDatabaseHas('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>1,'active_stamp_count'=>0]);
         $this->get($response->headers->get('Location'))->assertOk()->assertSee('Get your loyalty card');
         preg_match('~/welcome/([^/?]+)~',$response->headers->get('Location'),$matches);
@@ -141,9 +345,48 @@ class ExampleTest extends TestCase
         $this->get('/card/not-a-valid-token')->assertNotFound();
         $this->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class);
         $again=$this->get('/join');
-        $duplicate=$this->from('/join')->post('/join',['first_name'=>' Ava ','last_name'=>'Santos','birthday'=>'2002-03-04','registration_key'=>$again->viewData('formKey')]);
-        $duplicate->assertRedirect('/join')->assertSessionHasErrors('duplicate');
+        $duplicate=$this->from('/join')->post('/join',['first_name'=>' Ava ','last_name'=>'Santos','birthday'=>'2002-03-04','email'=>'AVA.SANTOS@example.com','registration_key'=>$again->viewData('formKey')]);
+        $duplicate->assertRedirect('/join')->assertSessionHasErrors('email');
         $this->assertDatabaseCount('customers',1);
+    }
+
+    public function test_customer_registration_requires_valid_email_and_all_required_fields(): void
+    {
+        $form=$this->get('/join');
+        $this->from('/join')->post('/join',['first_name'=>'Ava','last_name'=>'Santos','birthday'=>'2002-03-04','email'=>'not-an-email','registration_key'=>$form->viewData('formKey')])->assertSessionHasErrors('email');
+        $again=$this->get('/join');
+        $this->from('/join')->post('/join',['first_name'=>'Ava','last_name'=>'Santos','birthday'=>'2002-03-04','registration_key'=>$again->viewData('formKey')])->assertSessionHasErrors('email');
+        $this->assertDatabaseCount('customers',0);
+    }
+
+    public function test_customers_may_share_names_and_birthdays_but_need_distinct_emails(): void
+    {
+        $payload=['first_name'=>'Ava','last_name'=>'Santos','birthday'=>'2002-03-04'];
+        $firstForm=$this->get('/join');
+        $this->post('/join',[...$payload,'email'=>'ava1@example.com','registration_key'=>$firstForm->viewData('formKey')])->assertRedirect();
+        $secondForm=$this->get('/join');
+        $this->post('/join',[...$payload,'email'=>'ava2@example.com','registration_key'=>$secondForm->viewData('formKey')])->assertRedirect();
+        $this->assertDatabaseCount('customers',2);
+        $this->assertDatabaseCount('stamp_cycles',2);
+    }
+
+    public function test_existing_customers_without_email_remain_valid_and_case_insensitive_email_uniqueness_is_enforced(): void
+    {
+        $existing=\App\Models\Customer::create(['customer_code'=>'ORN-0098','full_name'=>'Existing Customer','email'=>null]);
+        \App\Models\Customer::create(['customer_code'=>'ORN-0099','full_name'=>'Another Existing Customer','email'=>null]);
+        $this->assertDatabaseHas('customers',['id'=>$existing->id,'email'=>null]);
+        $form=$this->get('/join');
+        $this->post('/join',['first_name'=>'Email','last_name'=>'Owner','birthday'=>'2000-01-01','email'=>'existing@example.com','registration_key'=>$form->viewData('formKey')])->assertRedirect();
+        $this->assertDatabaseHas('customers',['email'=>'existing@example.com']);
+        $duplicateForm=$this->get('/join');
+        $this->from('/join')->post('/join',['first_name'=>'Other','last_name'=>'Person','birthday'=>'2001-01-01','email'=>' EXISTING@example.com ','registration_key'=>$duplicateForm->viewData('formKey')])->assertSessionHasErrors('email');
+        try {
+            \App\Models\Customer::create(['customer_code'=>'ORN-0100','full_name'=>'Direct Duplicate','email'=>'EXISTING@example.com']);
+            $this->fail('The database email unique index should reject a case-insensitive duplicate.');
+        } catch (\Illuminate\Database\QueryException $exception) {
+            $this->assertTrue(true);
+        }
+        $this->assertDatabaseCount('customers',3);
     }
 
     public function test_feedback_is_validated_and_saved_without_contact_details(): void

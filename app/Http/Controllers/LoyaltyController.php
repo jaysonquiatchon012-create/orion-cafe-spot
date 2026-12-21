@@ -12,6 +12,7 @@ use App\Models\StampCycle;
 use App\Services\GoogleWalletService;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
+use App\Services\CustomerEmailNotifications;
 
 class LoyaltyController extends Controller
 {
@@ -46,7 +47,17 @@ class LoyaltyController extends Controller
             if(StampTransaction::where('idempotency_key',$d['idempotency_key'])->exists()) return $c;
             $prev=$c->active_stamps; $next=$d['action']==='add'?$prev+1:$prev-1;
             if($next<0) throw new \DomainException('There are no stamps to void.'); if($next>10) throw new \DomainException('The customer already has ten stamps. Redeem Free Coffee first.');
-            $c->active_stamps=$next; $c->save();$cycle=$c->cycles()->firstOrCreate(['cycle_number'=>$c->cycle_number],['active_stamp_count'=>$prev,'started_at'=>$c->created_at??now(),'status'=>'active']);$cycle->update(['active_stamp_count'=>$next]);$c->transactions()->create(['staff_id'=>$request->user()->id,'transaction_type'=>$d['action']==='add'?'stamp_added':'stamp_voided','quantity'=>1,'previous_balance'=>$prev,'new_balance'=>$next,'reason'=>null,'idempotency_key'=>$d['idempotency_key'],'cycle_number'=>$c->cycle_number,'stamp_cycle_id'=>$cycle->id]); return $c;
+            $c->active_stamps=$next; $c->save();$cycle=$c->cycles()->firstOrCreate(['cycle_number'=>$c->cycle_number],['active_stamp_count'=>$prev,'started_at'=>$c->created_at??now(),'status'=>'active']);$cycle->update(['active_stamp_count'=>$next]);$transaction=$c->transactions()->create(['staff_id'=>$request->user()->id,'transaction_type'=>$d['action']==='add'?'stamp_added':'stamp_voided','quantity'=>1,'previous_balance'=>$prev,'new_balance'=>$next,'reason'=>null,'idempotency_key'=>$d['idempotency_key'],'cycle_number'=>$c->cycle_number,'stamp_cycle_id'=>$cycle->id]);
+            if($d['action']==='add'){
+                $notifications=app(CustomerEmailNotifications::class);
+                $notifications->queueOnce($c,'stamp-added:'.$transaction->id,'stamp_updated',$next);
+                foreach(\App\Models\Reward::where('is_active',true)->orderBy('stamps_required')->get() as $reward){
+                    if($prev<$reward->stamps_required&&$next>=$reward->stamps_required){
+                        $notifications->queueOnce($c,'reward-unlocked:'.$cycle->id.':'.$reward->id,'reward_unlocked',null,$reward->name);
+                    }
+                }
+            }
+            return $c;
         }); } catch(\DomainException $e) { return response()->json(['message'=>$e->getMessage()],422); } catch(\Throwable $e) { Log::error('Stamp transaction failed',['customer_id'=>$customer->id,'action'=>$d['action'],'message'=>$e->getMessage()]); return response()->json(['message'=>'Could not save this stamp. Please try again.'],500); }
         $this->syncWallet($updated);$balance=$updated->active_stamps.'/10';$verb=$d['action']==='add'?'Stamp Added: ':'Stamp Voided: ';return response()->json(['message'=>$verb.$balance,'customer'=>$this->customerData($updated)]);
     }
@@ -60,8 +71,9 @@ class LoyaltyController extends Controller
             if($reward->resets_cycle && $c->active_stamps>=$upsizeThreshold && !$c->redemptions()->where('cycle_number',$c->cycle_number)->where('reward_name','Free Upsize')->exists()) throw new \DomainException('Redeem the earned Free Upsize before completing this stamp cycle.');
             $cycle=$c->cycles()->firstOrCreate(['cycle_number'=>$c->cycle_number],['active_stamp_count'=>$c->active_stamps,'started_at'=>$c->created_at??now(),'status'=>'active']);
             $cycle->update(['active_stamp_count'=>$c->active_stamps]);
-            $c->redemptions()->create(['staff_id'=>$request->user()->id,'reward_id'=>$reward->id,'stamp_cycle_id'=>$cycle->id,'cycle_number'=>$c->cycle_number,'reward_name'=>$d['reward'],'redeemed_at'=>now()]);
+            $redemption=$c->redemptions()->create(['staff_id'=>$request->user()->id,'reward_id'=>$reward->id,'stamp_cycle_id'=>$cycle->id,'cycle_number'=>$c->cycle_number,'reward_name'=>$d['reward'],'redeemed_at'=>now()]);
             if($reward->resets_cycle) { $prev=$c->active_stamps;$cycle->update(['active_stamp_count'=>$prev,'status'=>'completed','completed_at'=>now()]);$c->active_stamps=0;$c->cycle_number++;$c->save();$c->cycles()->create(['cycle_number'=>$c->cycle_number,'active_stamp_count'=>0,'started_at'=>now(),'status'=>'active']);$c->transactions()->create(['staff_id'=>$request->user()->id,'transaction_type'=>'cycle_reset','quantity'=>0,'previous_balance'=>$prev,'new_balance'=>0,'reason'=>'Free Coffee redeemed; new cycle started.','idempotency_key'=>(string)Str::uuid(),'cycle_number'=>$c->cycle_number-1,'stamp_cycle_id'=>$cycle->id]); }
+            app(CustomerEmailNotifications::class)->queueOnce($c,'reward-redeemed:'.$redemption->id,'reward_redeemed',null,$reward->name);
             return $c;
         }); } catch(\DomainException $e) { return response()->json(['message'=>$e->getMessage()],422); }
         $this->syncWallet($c);return response()->json(['message'=>$d['reward'].' redeemed successfully.','customer'=>$this->customerData($c)]);
