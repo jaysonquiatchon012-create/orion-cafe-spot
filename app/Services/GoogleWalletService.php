@@ -28,8 +28,9 @@ class GoogleWalletService
 
     public function sync(Customer $customer): bool
     {
+        if (!$this->configured()) return false;
         $pass = $customer->walletPass;
-        if (!$this->configured() || !$pass) return false;
+        if (!$pass) return false;
         $account = $this->account();
         $token = $this->apiToken($account);
         $response = Http::withToken($token)->acceptJson()->patch('https://walletobjects.googleapis.com/walletobjects/v1/loyaltyObject/'.rawurlencode($pass->wallet_object_id), $this->objectPayload($customer, $pass->wallet_object_id, $pass->class_id));

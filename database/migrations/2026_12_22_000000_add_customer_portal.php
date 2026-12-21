@@ -29,11 +29,6 @@ return new class extends Migration {
             $table->string('category', 50); $table->unsignedTinyInteger('rating'); $table->text('message'); $table->timestamps();
             $table->index('created_at');
         });
-        Schema::create('google_wallet_passes', function (Blueprint $table) {
-            $table->id(); $table->foreignId('customer_id')->unique()->constrained()->cascadeOnDelete();
-            $table->string('issuer_id'); $table->string('class_id'); $table->string('wallet_object_id')->unique();
-            $table->string('status')->default('pending'); $table->timestamp('last_synced_at')->nullable(); $table->timestamps();
-        });
         DB::table('customers')->orderBy('id')->get()->each(function ($customer) {
             $name=trim((string)$customer->full_name);$parts=preg_split('/\s+/u',$name,2);
             DB::table('customers')->where('id',$customer->id)->update(['first_name'=>$parts[0]??$name,'last_name'=>$parts[1]??'','qr_secret'=>Crypt::encryptString((string)$customer->qr_token),'qr_token_hash'=>hash('sha256',(string)$customer->qr_token)]);

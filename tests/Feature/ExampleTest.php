@@ -29,7 +29,8 @@ class ExampleTest extends TestCase
         $staff=\App\Models\User::factory()->create();
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0001','full_name'=>'Test Customer']);
         $this->actingAs($staff)->postJson("/admin/customers/{$customer->id}/stamp",['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
-        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'new_balance'=>1]);
+        $cycle=\App\Models\StampCycle::where('customer_id',$customer->id)->where('cycle_number',1)->firstOrFail();
+        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'stamp_cycle_id'=>$cycle->id,'quantity'=>1,'new_balance'=>1]);
         $this->assertDatabaseHas('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>1,'active_stamp_count'=>1]);
         $customer->update(['active_stamps'=>10]);
         $this->postJson("/admin/customers/{$customer->id}/stamp",['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertUnprocessable();
@@ -57,7 +58,10 @@ class ExampleTest extends TestCase
         $this->assertSame(2,$customer->fresh()->cycle_number);
         $this->assertSame($token,$customer->fresh()->qr_token);
         $this->assertDatabaseHas('reward_redemptions',['customer_id'=>$customer->id,'reward_name'=>'Free Upsize','cycle_number'=>1]);
-        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'cycle_reset']);
+        $rewardId=\App\Models\Reward::where('name','Free Upsize')->value('id');
+        $cycleId=\App\Models\StampCycle::where('customer_id',$customer->id)->where('cycle_number',1)->value('id');
+        $this->assertDatabaseHas('reward_redemptions',['customer_id'=>$customer->id,'reward_name'=>'Free Upsize','reward_id'=>$rewardId,'stamp_cycle_id'=>$cycleId]);
+        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'cycle_reset','quantity'=>0,'stamp_cycle_id'=>$cycleId]);
         $this->assertDatabaseHas('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>1,'status'=>'completed']);
         $this->assertDatabaseHas('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>2,'status'=>'active','active_stamp_count'=>0]);
     }
@@ -107,6 +111,13 @@ class ExampleTest extends TestCase
         $this->postJson('/admin/customers/'.$customer->id.'/stamp',$payload)->assertOk();
         $this->assertSame(1,$customer->fresh()->active_stamps);
         $this->assertDatabaseCount('stamp_transactions',1);
+    }
+
+    public function test_reward_catalog_contains_the_existing_upsizing_and_coffee_rules(): void
+    {
+        $this->assertDatabaseHas('rewards',['name'=>'Free Upsize','stamps_required'=>5,'resets_cycle'=>false,'is_active'=>true]);
+        $this->assertDatabaseHas('rewards',['name'=>'Free Coffee','stamps_required'=>10,'resets_cycle'=>true,'is_active'=>true]);
+        $this->assertSame(2,\App\Models\Reward::count());
     }
 
     public function test_customer_can_register_with_only_name_and_birthday_and_receive_private_card_access(): void

@@ -34,8 +34,11 @@ class CustomerPortalController extends Controller
     }
     public function welcome(string $accessToken){$customer=$this->findByAccess($accessToken);return $this->privateView('customer.welcome',['customer'=>$customer,'accessToken'=>$accessToken]);}
     public function card(string $accessToken){
-        $customer=$this->findByAccess($accessToken);$customer->load(['redemptions'=>fn($q)=>$q->where('cycle_number',$customer->cycle_number),'walletPass']);
-        return $this->privateView('customer.card',['customer'=>$customer,'accessToken'=>$accessToken,'walletConfigured'=>app(GoogleWalletService::class)->configured()]);
+        $customer=$this->findByAccess($accessToken);$walletConfigured=app(GoogleWalletService::class)->configured();
+        $relations=['redemptions'=>fn($q)=>$q->where('cycle_number',$customer->cycle_number)];
+        if($walletConfigured)$relations[]='walletPass';
+        $customer->load($relations);
+        return $this->privateView('customer.card',['customer'=>$customer,'accessToken'=>$accessToken,'walletConfigured'=>$walletConfigured]);
     }
     public function cardStatus(string $accessToken){$c=$this->findByAccess($accessToken);$redeemed=$c->redemptions()->where('cycle_number',$c->cycle_number)->pluck('reward_name')->all();return response()->json(['stamps'=>$c->active_stamps,'cycle'=>$c->cycle_number,'status'=>$c->account_status,'upsize'=>$c->active_stamps>=5&&!in_array('Free Upsize',$redeemed),'upsize_redeemed'=>in_array('Free Upsize',$redeemed),'coffee'=>$c->active_stamps>=10,'updated_at'=>$c->updated_at->toIso8601String()])->header('Cache-Control','private, no-store, max-age=0');}
     public function wallet(string $accessToken,GoogleWalletService $wallet){
