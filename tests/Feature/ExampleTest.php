@@ -74,10 +74,31 @@ class ExampleTest extends TestCase
     public function test_customer_profile_and_activity_pages_render(): void
     {
         $staff=\App\Models\User::factory()->create();
-        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0003','full_name'=>'Profile Customer']);
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0003','full_name'=>'Profile Customer','active_stamps'=>10,'qr_secret'=>'private-profile-scan-token']);
+        $customer->transactions()->create(['staff_id'=>$staff->id,'transaction_type'=>'stamp_added','quantity'=>1,'previous_balance'=>9,'new_balance'=>10,'reason'=>null,'idempotency_key'=>(string)\Illuminate\Support\Str::uuid(),'cycle_number'=>1]);
+        $customer->redemptions()->create(['staff_id'=>$staff->id,'cycle_number'=>1,'reward_name'=>'Free Upsize','redeemed_at'=>now()]);
         $this->get('/admin/activity')->assertRedirect('/admin/login');
-        $this->actingAs($staff)->get("/admin/customers/{$customer->id}")->assertOk()->assertSee('Scan token');
+        $response=$this->actingAs($staff)->get("/admin/customers/{$customer->id}")->assertOk()
+            ->assertSee('Back to customers')->assertSee('CUSTOMER QR CODE')->assertSee('ORN-0003')
+            ->assertSee('Free Upsize')->assertSee('Redeemed')->assertSee('Free Coffee')->assertSee('Eligible')
+            ->assertSee('Stamp Added')->assertSee('9 to 10')->assertSee('No reason provided')
+            ->assertDontSee('Scan token')->assertDontSee('Ãƒ')->assertDontSee('â†’');
+        $this->assertStringNotContainsString('<code>private-profile-scan-token</code>', $response->getContent());
+        $this->assertStringContainsString('private-profile-scan-token', $response->getContent(), 'The existing customer QR still needs its token payload.');
         $this->actingAs($staff)->get('/admin/activity')->assertOk()->assertSee('Reward redemptions');
+    }
+
+    public function test_customer_profile_shows_an_empty_history_only_when_no_activity_exists(): void
+    {
+        $staff=\App\Models\User::factory()->create();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMPTY1','full_name'=>'Empty Profile']);
+        $this->actingAs($staff)->get("/admin/customers/{$customer->id}")->assertOk()
+            ->assertSee('No stamp transactions or reward redemptions have been recorded.');
+
+        $customer->redemptions()->create(['staff_id'=>$staff->id,'cycle_number'=>1,'reward_name'=>'Free Upsize','redeemed_at'=>now()]);
+        $this->get("/admin/customers/{$customer->id}")->assertOk()
+            ->assertSee('Free Upsize redeemed')
+            ->assertDontSee('No stamp transactions or reward redemptions have been recorded.');
     }
 
     public function test_dashboard_reward_status_checks_the_current_stamp_cycle(): void

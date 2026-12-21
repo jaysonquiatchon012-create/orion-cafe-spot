@@ -31,7 +31,30 @@ class LoyaltyController extends Controller
     public function customers(Request $request) {
         $q=trim($request->query('q','')); $customers=Customer::when($q,fn($b)=>$b->where(fn($x)=>$x->whereRaw('LOWER(full_name) LIKE ?', ['%'.strtolower($q).'%'])->orWhereRaw('LOWER(customer_code) LIKE ?', ['%'.strtolower($q).'%'])))->latest()->paginate(15)->withQueryString(); return view('customers',compact('customers','q'));
     }
-    public function customer(Customer $customer) { return view('customer',['customer'=>$customer->load(['transactions.staff','redemptions.staff'])]); }
+    public function customer(Customer $customer)
+    {
+        $customer->load(['transactions.staff', 'redemptions.staff']);
+
+        $transactions = $customer->transactions->map(fn ($transaction) => [
+            'action' => Str::headline($transaction->transaction_type),
+            'balance' => $transaction->previous_balance.' to '.$transaction->new_balance,
+            'staff' => $transaction->staff?->name ?? 'Unknown',
+            'reason' => $transaction->reason ?: 'No reason provided',
+            'created_at' => $transaction->created_at,
+        ]);
+
+        $redemptions = $customer->redemptions->map(fn ($redemption) => [
+            'action' => $redemption->reward_name.' redeemed',
+            'balance' => 'Cycle '.$redemption->cycle_number,
+            'staff' => $redemption->staff?->name ?? 'Unknown',
+            'reason' => 'Reward redemption',
+            'created_at' => $redemption->redeemed_at,
+        ]);
+
+        $history = $transactions->concat($redemptions)->sortByDesc('created_at')->values();
+
+        return view('customer', compact('customer', 'history'));
+    }
     public function scan(string $token) { $c=Customer::where('qr_token_hash',hash('sha256',$token))->where('account_status','active')->first(); abort_unless($c,404); return response()->json($this->customerData($c)); }
     private function customerData(Customer $c) {
         $redeemed=$c->redemptions()->where('cycle_number',$c->cycle_number)->pluck('reward_name')->all();
