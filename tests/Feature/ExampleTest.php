@@ -187,12 +187,10 @@ class ExampleTest extends TestCase
         Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='reward_redeemed'&&$mail->rewardName==='Free Coffee');
     }
 
-    public function test_queued_lifecycle_mails_require_database_commit_and_retry_safely(): void
+    public function test_queued_lifecycle_mails_require_database_commit_and_keep_both_email_templates(): void
     {
         $mail=new CustomerLifecycleMail('welcome','Ava');
         $this->assertInstanceOf(\Illuminate\Contracts\Queue\ShouldQueueAfterCommit::class,$mail);
-        $this->assertSame(3,$mail->tries);
-        $this->assertSame([30,120,300],$mail->backoff);
         $this->assertSame('emails.customer-lifecycle',$mail->content()->view);
         $this->assertSame('emails.customer-lifecycle-text',$mail->content()->text);
     }
@@ -242,12 +240,352 @@ class ExampleTest extends TestCase
         ]);
         \Illuminate\Support\Facades\Mail::purge('mailjet');
         Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-COMMIT1','full_name'=>'Commit Customer','first_name'=>'Commit','email'=>'commit@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
         $transactions=app('db.transactions');
         $transactions->begin('mailjet-sync-test',1);
-        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->queue(new CustomerLifecycleMail('welcome','Ava'));
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->queue(new CustomerLifecycleMail('welcome','Commit',null,null,$eventId));
         Http::assertNothingSent();
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'pending','attempt_count'=>0]);
         $transactions->commit('mailjet-sync-test',1,0);
         Http::assertSentCount(1);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'accepted','attempt_count'=>1]);
+    }
+
+    public function test_notification_delivery_tracking_defaults_old_rows_to_unknown_and_new_events_to_pending(): void
+    {
+        Mail::fake();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-STATE01','full_name'=>'State Customer','first_name'=>'State','email'=>'state@example.com']);
+
+        $this->assertTrue(app(CustomerEmailNotifications::class)->queueOnce($customer,'welcome:'.$customer->id,'welcome'));
+        $pendingId=(int)DB::table('customer_email_notifications')->where('event_key','welcome:'.$customer->id)->value('id');
+        $unknownId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'legacy:'.$customer->id,'notification_type'=>'welcome',
+            'created_at'=>now(),'updated_at'=>now(),
+        ]);
+
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$pendingId,'delivery_status'=>'pending','attempt_count'=>0,'accepted_at'=>null]);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$unknownId,'delivery_status'=>'unknown','attempt_count'=>0,'accepted_at'=>null]);
+        Mail::assertQueued(CustomerLifecycleMail::class,1);
+    }
+
+    public function test_notification_retry_reuses_failed_event_and_never_retries_accepted_events(): void
+    {
+        config(['queue.default'=>'sync','mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-RETRY01','full_name'=>'Retry Customer','first_name'=>'Retry','email'=>'retry@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'failed','attempt_count'=>1,'last_attempted_at'=>now(),'last_failure_category'=>'network_error',
+            'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
+
+        $this->assertSame('accepted',app(CustomerEmailNotifications::class)->retryFailed($eventId));
+        $this->assertDatabaseCount('customer_email_notifications',1);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'accepted','attempt_count'=>2,'last_failure_category'=>null]);
+        $this->assertNotNull(DB::table('customer_email_notifications')->where('id',$eventId)->value('accepted_at'));
+        Http::assertSentCount(1);
+
+        $this->assertSame('not_retryable',app(CustomerEmailNotifications::class)->retryFailed($eventId));
+        Http::assertSentCount(1);
+    }
+
+    public function test_duplicate_event_key_is_preserved_and_does_not_dispatch_another_notification(): void
+    {
+        Mail::fake();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-DUPE01','full_name'=>'Duplicate Customer','first_name'=>'Duplicate','email'=>'duplicate@example.com']);
+        $notifications=app(CustomerEmailNotifications::class);
+
+        $this->assertTrue($notifications->queueOnce($customer,'welcome:'.$customer->id,'welcome'));
+        $this->assertFalse($notifications->queueOnce($customer,'welcome:'.$customer->id,'welcome'));
+
+        $this->assertDatabaseCount('customer_email_notifications',1);
+        Mail::assertQueued(CustomerLifecycleMail::class,1);
+    }
+
+    public function test_concurrent_retry_during_an_in_flight_attempt_is_rejected(): void
+    {
+        config(['queue.default'=>'sync','mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-CONCUR1','full_name'=>'Concurrent Customer','first_name'=>'Concurrent','email'=>'concurrent@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'failed','attempt_count'=>1,'last_attempted_at'=>now(),'last_failure_category'=>'network_error',
+            'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        $nestedRetryStatus=null;
+        Http::fake(function () use ($eventId, &$nestedRetryStatus) {
+            $nestedRetryStatus=app(CustomerEmailNotifications::class)->retryFailed($eventId);
+
+            return Http::response(['Messages'=>[['Status'=>'success']]],200);
+        });
+
+        $this->assertSame('accepted',app(CustomerEmailNotifications::class)->retryFailed($eventId));
+        $this->assertSame('not_retryable',$nestedRetryStatus);
+        Http::assertSentCount(1);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'accepted','attempt_count'=>2]);
+    }
+
+    public function test_conditional_delivery_claim_with_zero_affected_rows_never_calls_sender(): void
+    {
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-ZERO01','full_name'=>'Zero Claim','first_name'=>'Zero','email'=>'zero@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        DB::statement("CREATE TRIGGER reject_notification_claim BEFORE UPDATE OF delivery_status ON customer_email_notifications WHEN OLD.id = {$eventId} AND NEW.delivery_status = 'sending' BEGIN SELECT RAISE(IGNORE); END");
+        $sendCalls=0;
+
+        $result=app(CustomerEmailNotifications::class)->deliver($eventId,function() use (&$sendCalls) {
+            $sendCalls++;
+            return null;
+        });
+
+        $this->assertNull($result);
+        $this->assertSame(0,$sendCalls);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'pending','attempt_count'=>0]);
+    }
+
+    public function test_fifth_sending_attempt_blocks_any_further_retry_and_does_not_reset_count(): void
+    {
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-LIMIT1','full_name'=>'Limit Customer','first_name'=>'Limit','email'=>'limit@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>4,'last_attempted_at'=>now(),'last_failure_category'=>null,
+            'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        Http::fake();
+
+        $sendCalls=0;
+        app(CustomerEmailNotifications::class)->deliver($eventId,function() use (&$sendCalls) {
+            $sendCalls++;
+            throw new \RuntimeException('Simulated send failure.');
+        });
+
+        $this->assertSame(1,$sendCalls);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>5]);
+        $this->assertSame('attempt_limit',app(CustomerEmailNotifications::class)->retryFailed($eventId));
+        Http::assertNothingSent();
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>5,'last_failure_category'=>'attempt_limit_reached']);
+    }
+
+    public function test_stale_pending_event_is_visible_and_resumes_through_guarded_delivery(): void
+    {
+        config(['queue.default'=>'sync','mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-PEND01','full_name'=>'Pending Customer','first_name'=>'Pending','email'=>'pending@example.com']);
+        $old=now()->subMinutes(6);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>$old,'updated_at'=>$old,
+        ]);
+        $admin=\App\Models\User::factory()->create(['role'=>'admin']);
+        $this->actingAs($admin)->get('/admin/notifications/failed')->assertOk()
+            ->assertSee('Stale pending notifications')->assertSee((string)$eventId);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
+
+        $this->actingAs($admin)->post('/admin/notifications/'.$eventId.'/resume')->assertRedirect(route('notifications.failed'));
+        Http::assertSentCount(1);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'accepted','attempt_count'=>1]);
+    }
+
+    public function test_stale_sending_is_visible_for_investigation_without_retry_action(): void
+    {
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-SEND01','full_name'=>'Sending Customer','first_name'=>'Sending','email'=>'sending@example.com']);
+        $old=now()->subMinutes(6);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'sending','attempt_count'=>1,'last_attempted_at'=>$old,'created_at'=>$old,'updated_at'=>$old,
+        ]);
+        $admin=\App\Models\User::factory()->create(['role'=>'admin']);
+        $response=$this->actingAs($admin)->get('/admin/notifications/failed')->assertOk()
+            ->assertSee('Stale sending notifications — investigate only')
+            ->assertSee('may already have been accepted by Mailjet')
+            ->assertSee('Sending — investigate only')
+            ->assertSee((string)$eventId);
+
+        $this->assertStringNotContainsString('/notifications/'.$eventId.'/resume',$response->getContent());
+        $this->assertStringNotContainsString('/notifications/'.$eventId.'/retry',$response->getContent());
+    }
+
+    public function test_admin_recovery_post_requires_authentication_and_admin_role(): void
+    {
+        $staff=\App\Models\User::factory()->create(['role'=>'staff']);
+        $this->post('/admin/notifications/123/retry')->assertRedirect(route('login'));
+        $this->actingAs($staff)->post('/admin/notifications/123/retry')->assertForbidden();
+        $this->actingAs($staff)->post('/admin/notifications/123/resume')->assertForbidden();
+    }
+
+    public function test_success_flash_is_rendered_on_email_recovery_page(): void
+    {
+        $admin=\App\Models\User::factory()->create(['role'=>'admin']);
+        $this->actingAs($admin)->withSession(['success'=>'Mailjet accepted the retry.'])->get('/admin/notifications/failed')
+            ->assertOk()->assertSee('Mailjet accepted the retry.');
+    }
+
+    public function test_admin_receives_attempt_limit_message_and_no_retry_is_dispatched(): void
+    {
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-LIMIT2','full_name'=>'Limit UI Customer','first_name'=>'Limit','email'=>'limit-ui@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'failed','attempt_count'=>5,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        $admin=\App\Models\User::factory()->create(['role'=>'admin']);
+
+        $this->actingAs($admin)->post('/admin/notifications/'.$eventId.'/retry')
+            ->assertRedirect(route('notifications.failed'))
+            ->assertSessionHas('error','This event reached the maximum of 5 sending attempts and cannot be retried.');
+    }
+
+    public function test_failed_event_with_unavailable_mailable_is_marked_with_sanitized_failure(): void
+    {
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-PREP01','full_name'=>'Prepare Customer','first_name'=>'Prepare','email'=>'prepare@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'invalid-key','notification_type'=>'welcome',
+            'delivery_status'=>'failed','attempt_count'=>1,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+
+        $this->assertSame('failed',app(CustomerEmailNotifications::class)->retryFailed($eventId));
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','last_failure_category'=>'event_preparation_failed','attempt_count'=>1]);
+    }
+
+    public function test_independent_database_connection_cannot_claim_an_event_already_being_sent(): void
+    {
+        $originalDefault=DB::getDefaultConnection();
+        $originalConfigDefault=config('database.default');
+        $path=tempnam(sys_get_temp_dir(),'orion-notification-');
+        $pdo=new \PDO('sqlite:'.$path);
+        $pdo->exec('CREATE TABLE customer_email_notifications (id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, notification_type TEXT, delivery_status TEXT, attempt_count INTEGER, last_attempted_at TEXT NULL, last_failure_category TEXT NULL, accepted_at TEXT NULL, created_at TEXT, updated_at TEXT)');
+        $pdo->exec("INSERT INTO customer_email_notifications (id,event_key,notification_type,delivery_status,attempt_count,created_at,updated_at) VALUES (1,'welcome:1','welcome','pending',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)");
+        $connection=['driver'=>'sqlite','database'=>$path,'prefix'=>'','foreign_key_constraints'=>true];
+        config(['database.connections.notification_primary'=>$connection,'database.connections.notification_secondary'=>$connection]);
+        DB::purge('notification_primary');
+        DB::purge('notification_secondary');
+        DB::setDefaultConnection('notification_primary');
+        $secondarySendCalls=0;
+
+        try {
+            app(CustomerEmailNotifications::class)->deliver(1,function() use (&$secondarySendCalls) {
+                DB::setDefaultConnection('notification_secondary');
+                try {
+                    app(CustomerEmailNotifications::class)->deliver(1,function() use (&$secondarySendCalls) {
+                        $secondarySendCalls++;
+                        return null;
+                    });
+                } finally {
+                    DB::setDefaultConnection('notification_primary');
+                }
+                return null;
+            });
+            $this->assertSame(0,$secondarySendCalls);
+            $this->assertSame('failed',DB::table('customer_email_notifications')->where('id',1)->value('delivery_status'));
+        } finally {
+            DB::setDefaultConnection($originalDefault);
+            config(['database.default'=>$originalConfigDefault]);
+            DB::purge('notification_primary');
+            DB::purge('notification_secondary');
+            unset($pdo);
+            if (is_file($path)) {
+                unlink($path);
+            }
+        }
+    }
+
+    public function test_missing_mailjet_credentials_fail_the_event_without_calling_the_api(): void
+    {
+        config(['mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'','mail.mailers.mailjet.secret_key'=>'']);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        Http::fake();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-NOKEY1','full_name'=>'No Key Customer','first_name'=>'No Key','email'=>'nokey@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','No Key',null,null,$eventId));
+
+        Http::assertNothingSent();
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'credentials_missing']);
+    }
+
+    public function test_mailjet_connection_failure_is_recorded_as_failed_after_bounded_attempts(): void
+    {
+        config(['mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key','mail.mailers.mailjet.timeout'=>1]);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-NET001','full_name'=>'Network Customer','first_name'=>'Network','email'=>'network@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        $networkAttempts=0;
+        Http::fake(function () use (&$networkAttempts) {
+            $networkAttempts++;
+
+            throw new \Illuminate\Http\Client\ConnectionException('Simulated network failure.');
+        });
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','Network',null,null,$eventId));
+
+        $this->assertSame(3,$networkAttempts);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'network_error']);
+    }
+
+    public function test_mailjet_timeout_is_recorded_as_failed_after_bounded_attempts(): void
+    {
+        config(['mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key','mail.mailers.mailjet.timeout'=>1]);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-TIME01','full_name'=>'Timeout Customer','first_name'=>'Timeout','email'=>'timeout@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        $timeoutAttempts=0;
+        Http::fake(function () use (&$timeoutAttempts) {
+            $timeoutAttempts++;
+
+            throw new \Illuminate\Http\Client\ConnectionException('Simulated timeout.');
+        });
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','Timeout',null,null,$eventId));
+
+        $this->assertSame(3,$timeoutAttempts);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'network_error']);
+    }
+
+    public function test_mailjet_retries_http_429_then_marks_the_event_accepted(): void
+    {
+        config(['mail.default'=>'mailjet','mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
+        \Illuminate\Support\Facades\Mail::purge('mailjet');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-RATE01','full_name'=>'Rate Customer','first_name'=>'Rate','email'=>'rate@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::sequence()->pushStatus(429)->pushStatus(429)->push(['Messages'=>[['Status'=>'success']]],200)]);
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','Rate',null,null,$eventId));
+
+        Http::assertSentCount(3);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'accepted','attempt_count'=>1]);
+    }
+
+    public function test_admin_only_email_recovery_does_not_show_recipient_details(): void
+    {
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-ADMIN1','full_name'=>'Private Admin Test','first_name'=>'Private','email'=>'private@example.com']);
+        DB::table('customer_email_notifications')->insert([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'http_error','created_at'=>now(),'updated_at'=>now(),
+        ]);
+        $staff=\App\Models\User::factory()->create(['role'=>'staff']);
+        $admin=\App\Models\User::factory()->create(['role'=>'admin']);
+
+        $this->actingAs($staff)->get('/admin/notifications/failed')->assertForbidden();
+        $this->actingAs($admin)->get('/admin/notifications/failed')->assertOk()
+            ->assertSee('http error')->assertDontSee('ORN-ADMIN1')->assertDontSee('private@example.com')->assertDontSee('Private Admin Test');
     }
 
     public function test_registration_email_templates_render_html_and_plain_text_without_sending(): void
@@ -296,17 +634,24 @@ class ExampleTest extends TestCase
         Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'success']]],200)]);
         \Illuminate\Support\Facades\Log::spy();
 
-        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava',null,null,73));
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-LOG001','full_name'=>'Log Test','first_name'=>'Log','email'=>'customer@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','Log',null,null,$eventId));
 
         \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with(
             'Customer lifecycle email processing started after transaction commit.',
-            \Mockery::on(fn($context)=>$context['notification_event_id']===73&&$context['notification_type']==='welcome'&&$context['mail_default']==='mailjet'&&$context['queue_default']==='sync'&&$context['transport_class']===\App\Mail\Transport\MailjetApiTransport::class),
+            \Mockery::on(fn($context)=>$context['notification_event_id']===$eventId&&$context['notification_type']==='welcome'&&$context['mail_default']==='mailjet'&&$context['queue_default']==='sync'&&$context['transport_class']===\App\Mail\Transport\MailjetApiTransport::class),
         )->once();
-        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet HTTPS API request starting.',['notification_event_id'=>73])->once();
-        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet HTTP response received.',['notification_event_id'=>73,'http_status'=>200])->once();
-        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet API accepted the message.',['notification_event_id'=>73,'http_status'=>200])->once();
-        Http::assertSent(fn($request)=>$request['Messages'][0]['To'][0]['Email']==='customer@example.com'
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet HTTPS API request starting.',['notification_event_id'=>$eventId])->once();
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet HTTP response received.',['notification_event_id'=>$eventId,'http_status'=>200])->once();
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('info')->with('Mailjet API accepted the message.',['notification_event_id'=>$eventId,'http_status'=>200])->once();
+        Http::assertSent(fn($request)=>$request['Messages'][0]['To'][0]['Email']===$customer->email
             &&! array_key_exists('X-Orion-Notification-Event-ID',$request['Messages'][0]));
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'accepted','attempt_count'=>1]);
     }
 
     public function test_mailjet_api_transport_rejects_failed_http_and_api_responses(): void
@@ -325,25 +670,31 @@ class ExampleTest extends TestCase
     {
         config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
         Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['Messages'=>[['Status'=>'error']]],200)]);
-        try {
-            \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava'));
-            $this->fail('A Mailjet API error status must fail mail delivery.');
-        } catch (\Symfony\Component\Mailer\Exception\TransportException $exception) {
-            $this->assertStringContainsString('did not accept',$exception->getMessage());
-        }
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-REJECT1','full_name'=>'Reject Customer','first_name'=>'Reject','email'=>'reject@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','Reject',null,null,$eventId));
+
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'api_rejected']);
     }
 
     public function test_mailjet_api_transport_retries_server_errors_then_fails_cleanly(): void
     {
         config(['mail.mailers.mailjet.api_key'=>'test-primary-key','mail.mailers.mailjet.secret_key'=>'test-secret-key']);
         Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::sequence()->pushStatus(503)->pushStatus(503)->pushStatus(503)]);
-        try {
-            \Illuminate\Support\Facades\Mail::mailer('mailjet')->to('customer@example.com')->send(new CustomerLifecycleMail('welcome','Ava'));
-            $this->fail('Repeated server failures must fail mail delivery.');
-        } catch (\Symfony\Component\Mailer\Exception\TransportException $exception) {
-            $this->assertStringContainsString('HTTP 503',$exception->getMessage());
-        }
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-SERVER1','full_name'=>'Server Customer','first_name'=>'Server','email'=>'server@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+
+        \Illuminate\Support\Facades\Mail::mailer('mailjet')->to($customer->email)->send(new CustomerLifecycleMail('welcome','Server',null,null,$eventId));
+
         Http::assertSentCount(3);
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'http_error']);
     }
 
     public function test_production_sync_mail_failure_is_logged_without_turning_a_committed_action_into_an_http_failure(): void
@@ -358,7 +709,12 @@ class ExampleTest extends TestCase
         Http::fake(['https://api.mailjet.com/v3.1/send'=>Http::response(['ErrorMessage'=>'Unauthorized'],401)]);
         \Illuminate\Support\Facades\Log::spy();
 
-        $mailable=(new CustomerLifecycleMail('welcome','Ava'))->to('customer@example.com');
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-FAIL01','full_name'=>'Failure Test','first_name'=>'Failure','email'=>'customer@example.com']);
+        $eventId=DB::table('customer_email_notifications')->insertGetId([
+            'customer_id'=>$customer->id,'event_key'=>'welcome:'.$customer->id,'notification_type'=>'welcome',
+            'delivery_status'=>'pending','attempt_count'=>0,'created_at'=>now(),'updated_at'=>now(),
+        ]);
+        $mailable=(new CustomerLifecycleMail('welcome','Failure',null,null,$eventId))->to($customer->email);
         $result=$mailable->send(\Illuminate\Support\Facades\Mail::mailer('mailjet'));
 
         $this->assertNull($result);
@@ -370,6 +726,7 @@ class ExampleTest extends TestCase
             'Customer lifecycle email processing failed.',
             \Mockery::on(fn($context)=>$context['notification_type']==='welcome'&&$context['error_category']==='http_error'&&$context['http_status']===401),
         )->once();
+        $this->assertDatabaseHas('customer_email_notifications',['id'=>$eventId,'delivery_status'=>'failed','attempt_count'=>1,'last_failure_category'=>'http_error']);
     }
 
     public function test_customer_can_register_with_required_email_and_receive_private_card_access(): void

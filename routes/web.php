@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\LoyaltyController;
 use App\Http\Controllers\CustomerPortalController;
+use App\Http\Controllers\NotificationRecoveryController;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/', [CustomerPortalController::class, 'home'])->name('customer.home');
@@ -33,5 +34,14 @@ Route::middleware('auth')->group(function () {
     Route::post('/customers/{customer}/redeem', [LoyaltyController::class, 'redeem'])->middleware('throttle:20,1')->name('redeem');
     Route::get('/activity', [LoyaltyController::class, 'activity'])->name('activity');
     Route::get('/settings', fn () => view('settings'))->name('settings');
+    Route::get('/notifications/failed', [NotificationRecoveryController::class, 'index'])->name('notifications.failed');
+    Route::post('/notifications/{notificationId}/retry', [NotificationRecoveryController::class, 'retry'])
+        ->whereNumber('notificationId')
+        ->middleware('throttle:10,1')
+        ->name('notifications.retry');
+    Route::post('/notifications/{notificationId}/resume', [NotificationRecoveryController::class, 'resumePending'])
+        ->whereNumber('notificationId')
+        ->middleware('throttle:10,1')
+        ->name('notifications.resume');
 });
 });

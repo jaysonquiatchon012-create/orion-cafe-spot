@@ -12,15 +12,11 @@ use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Mail\SentMessage;
 use Illuminate\Contracts\Mail\Factory as MailFactory;
-use App\Mail\Transport\MailjetApiException;
-use Throwable;
+use App\Services\CustomerEmailNotifications;
 
 class CustomerLifecycleMail extends Mailable implements ShouldQueueAfterCommit
 {
     use Queueable, SerializesModels;
-
-    public int $tries = 3;
-    public array $backoff = [30, 120, 300];
 
     public function __construct(
         public string $notificationType,
@@ -32,37 +28,25 @@ class CustomerLifecycleMail extends Mailable implements ShouldQueueAfterCommit
 
     public function send($mailer): ?SentMessage
     {
-        try {
-            $resolvedMailer = $mailer instanceof MailFactory ? $mailer->mailer($this->mailer) : $mailer;
-            $transport = method_exists($resolvedMailer, 'getSymfonyTransport') ? $resolvedMailer->getSymfonyTransport() : null;
+        $resolvedMailer = $mailer instanceof MailFactory ? $mailer->mailer($this->mailer) : $mailer;
+        $transport = method_exists($resolvedMailer, 'getSymfonyTransport') ? $resolvedMailer->getSymfonyTransport() : null;
 
-            Log::info('Customer lifecycle email processing started after transaction commit.', [
-                'notification_event_id' => $this->notificationEventId,
-                'notification_type' => $this->notificationType,
-                'mail_default' => config('mail.default'),
-                'queue_default' => config('queue.default'),
-                'transport_class' => $transport ? $transport::class : 'unresolved',
-            ]);
+        Log::info('Customer lifecycle email processing started after transaction commit.', [
+            'notification_event_id' => $this->notificationEventId,
+            'notification_type' => $this->notificationType,
+            'mail_default' => config('mail.default'),
+            'queue_default' => config('queue.default'),
+            'transport_class' => $transport ? $transport::class : 'unresolved',
+        ]);
 
+        if ($this->notificationEventId === null) {
             return parent::send($mailer);
-        } catch (Throwable $exception) {
-            $context = [
-                'notification_event_id' => $this->notificationEventId,
-                'notification_type' => $this->notificationType,
-                'error_category' => $exception instanceof MailjetApiException ? $exception->errorCategory : 'unexpected_transport_error',
-                'http_status' => $exception instanceof MailjetApiException ? $exception->httpStatus : null,
-                'exception' => $exception::class,
-            ];
-
-            if (config('app.env') !== 'production' || config('queue.default') !== 'sync') {
-                Log::error('Customer lifecycle email processing failed.', $context);
-                throw $exception;
-            }
-
-            Log::error('Customer lifecycle email processing failed.', $context);
-
-            return null;
         }
+
+        return app(CustomerEmailNotifications::class)->deliver(
+            $this->notificationEventId,
+            fn (): ?SentMessage => parent::send($mailer),
+        );
     }
 
     public function headers(): Headers

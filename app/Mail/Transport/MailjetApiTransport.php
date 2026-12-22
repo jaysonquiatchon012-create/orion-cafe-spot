@@ -61,7 +61,11 @@ class MailjetApiTransport extends AbstractTransport
                 ->beforeSending(function () use ($notificationEventId): void {
                     Log::info('Mailjet HTTPS API request starting.', ['notification_event_id' => $notificationEventId]);
                 })
-                ->retry(3, 250, function ($exception) use ($notificationEventId): bool {
+                ->retry(3, static fn (int $attempt, mixed $exception): int => match ($attempt) {
+                    1 => 250,
+                    2 => 1000,
+                    default => 2000,
+                }, function ($exception) use ($notificationEventId): bool {
                     if ($exception instanceof RequestException) {
                         $status = $exception->response->status();
                         $retry = $exception->response->serverError() || $status === 429;
