@@ -1,6 +1,6 @@
 @extends('customer.layout')
 @section('title','My ORION loyalty card')
-@push('head')<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>@endpush
+@push('head')<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>@endpush
 @section('content')
 <section class="card-page">
     <div class="card-heading"><span class="eyebrow">ORION CAFE SPOT LOYALTY CLUB</span><h1>Your loyalty card</h1><p>Collect one stamp for every drink. Show your personal QR code at the counter.</p></div>
@@ -32,7 +32,7 @@
     <section class="wallet-panel card-wallet" aria-label="Google Wallet"><span class="eyebrow">KEEP YOUR LOYALTY CARD HANDY</span>@if($walletConfigured)<a class="customer-button wallet full" href="{{ route('customer.wallet',$accessToken) }}"><span class="wallet-g">G</span> Add to Google Wallet</a>@else<button type="button" class="customer-button wallet-disabled full" disabled>Add to Google Wallet</button>@endif</section>
 </section>
 @endsection
-@push('scripts')<script>
+@push('scripts')<script nonce="{{ request()->attributes->get('csp_nonce') }}">
 const upsizeUnlocked = @json($upsizeAvailable), upsizeWasRedeemed = @json($upsizeRedeemed);
 function paintStampSlots(stamps, upsizeAvailable, upsizeRedeemed, coffeeAvailable){
     document.querySelectorAll('.customer-stamps .stamp-dot').forEach((slot,index)=>{

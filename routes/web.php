@@ -25,23 +25,31 @@ Route::middleware('guest')->group(function () {
 });
 Route::middleware('auth')->group(function () {
     Route::post('/logout', [LoyaltyController::class, 'logout'])->name('logout');
-    Route::get('/dashboard', [LoyaltyController::class, 'dashboard'])->name('dashboard');
-    Route::get('/customers', [LoyaltyController::class, 'customers'])->name('customers');
-    Route::get('/customers/{customer}', [LoyaltyController::class, 'customer'])->name('customers.show');
-    Route::get('/scanner', fn () => view('scanner'))->name('scanner');
-    Route::get('/scan/{token}', [LoyaltyController::class, 'scan'])->name('scan');
-    Route::post('/customers/{customer}/stamp', [LoyaltyController::class, 'stamp'])->middleware('throttle:20,1')->name('stamp');
-    Route::post('/customers/{customer}/redeem', [LoyaltyController::class, 'redeem'])->middleware('throttle:20,1')->name('redeem');
-    Route::get('/activity', [LoyaltyController::class, 'activity'])->name('activity');
-    Route::get('/settings', fn () => view('settings'))->name('settings');
-    Route::get('/notifications/failed', [NotificationRecoveryController::class, 'index'])->name('notifications.failed');
-    Route::post('/notifications/{notificationId}/retry', [NotificationRecoveryController::class, 'retry'])
-        ->whereNumber('notificationId')
-        ->middleware('throttle:10,1')
-        ->name('notifications.retry');
-    Route::post('/notifications/{notificationId}/resume', [NotificationRecoveryController::class, 'resumePending'])
-        ->whereNumber('notificationId')
-        ->middleware('throttle:10,1')
-        ->name('notifications.resume');
+    Route::middleware('role:admin')->group(function () {
+        Route::get('/dashboard', [LoyaltyController::class, 'dashboard'])->name('dashboard');
+        Route::get('/customers', [LoyaltyController::class, 'customers'])->name('customers');
+        Route::get('/customers/{customer}', [LoyaltyController::class, 'customer'])->name('customers.show');
+        Route::get('/activity', [LoyaltyController::class, 'activity'])->name('activity');
+        Route::get('/settings', fn () => view('settings'))->name('settings');
+        Route::get('/notifications/failed', [NotificationRecoveryController::class, 'index'])->name('notifications.failed');
+        Route::post('/notifications/{notificationId}/retry', [NotificationRecoveryController::class, 'retry'])
+            ->whereNumber('notificationId')
+            ->middleware('throttle:10,1')
+            ->name('notifications.retry');
+        Route::post('/notifications/{notificationId}/resume', [NotificationRecoveryController::class, 'resumePending'])
+            ->whereNumber('notificationId')
+            ->middleware('throttle:10,1')
+            ->name('notifications.resume');
+    });
+
+    Route::middleware('role:admin,staff')->group(function () {
+        Route::get('/scanner', fn () => view('scanner'))->name('scanner');
+        Route::get('/scan/{token}', [LoyaltyController::class, 'scan'])->middleware('throttle:120,1')->name('scan');
+        Route::post('/customers/{customer}/stamp/pending', [LoyaltyController::class, 'prepareStamp'])->middleware('throttle:20,1')->name('stamp.pending');
+        Route::post('/customers/{customer}/stamp/confirm', [LoyaltyController::class, 'confirmStamp'])->middleware('throttle:20,1')->name('stamp.confirm');
+        Route::post('/customers/{customer}/stamp/cancel', [LoyaltyController::class, 'cancelPendingStamp'])->middleware('throttle:20,1')->name('stamp.cancel');
+        Route::post('/customers/{customer}/stamp', [LoyaltyController::class, 'stamp'])->middleware('throttle:20,1')->name('stamp');
+        Route::post('/customers/{customer}/redeem', [LoyaltyController::class, 'redeem'])->middleware('throttle:20,1')->name('redeem');
+    });
 });
 });

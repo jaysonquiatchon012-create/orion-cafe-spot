@@ -8,6 +8,7 @@ use App\Services\GoogleWalletService;
 use App\Services\CustomerEmailNotifications;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -58,7 +59,7 @@ class CustomerPortalController extends Controller
         $customer=$this->findByAccess($accessToken);
         if(!$wallet->configured())return redirect()->route('customer.card',$accessToken)->with('wallet_error','Google Wallet is not configured yet. Your web loyalty card is ready to use.');
         try{return redirect()->away($wallet->saveUrl($customer));}
-        catch(Throwable $e){report($e);return redirect()->route('customer.card',$accessToken)->with('wallet_error','The wallet pass could not be prepared. Your loyalty card is still available here.');}
+        catch(Throwable $e){Log::warning('Google Wallet pass creation failed.',['error_category'=>'wallet_pass_creation_failure','exception'=>$e::class]);return redirect()->route('customer.card',$accessToken)->with('wallet_error','The wallet pass could not be prepared. Your loyalty card is still available here.');}
     }
     public function wifi(){return view('customer.wifi',['ssid'=>config('services.orion_wifi.ssid'),'password'=>config('services.orion_wifi.password')]);}
     public function feedbackForm(Request $request,?string $accessToken=null){$customer=$accessToken?$this->findByAccess($accessToken):null;return view('customer.feedback',['customer'=>$customer,'accessToken'=>$accessToken]);}

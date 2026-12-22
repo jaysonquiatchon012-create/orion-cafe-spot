@@ -13,6 +13,16 @@ use Tests\TestCase;
 class ExampleTest extends TestCase
 {
     use \Illuminate\Foundation\Testing\RefreshDatabase;
+
+    private function confirmStamp(int $customerId): \Illuminate\Testing\TestResponse
+    {
+        $pending = $this->postJson("/admin/customers/{$customerId}/stamp/pending")->assertOk();
+
+        return $this->postJson("/admin/customers/{$customerId}/stamp/confirm", [
+            'confirmation_token' => $pending->json('confirmation_token'),
+        ]);
+    }
+
     /**
      * A basic test example.
      */
@@ -23,28 +33,121 @@ class ExampleTest extends TestCase
         $response->assertOk()->assertSee('Start earning rewards');
     }
 
-    public function test_staff_can_open_the_dashboard_but_visitors_cannot(): void
+    public function test_admin_can_open_dashboard_but_staff_and_visitors_cannot(): void
     {
         $this->get('/admin/dashboard')->assertRedirect('/admin/login');
-        $this->actingAs(\App\Models\User::factory()->create())->get('/admin/dashboard')->assertOk();
+        $this->actingAs(\App\Models\User::factory()->create(['role' => 'staff']))->get('/admin/dashboard')->assertForbidden();
+        $this->actingAs(\App\Models\User::factory()->create(['role' => 'admin']))->get('/admin/dashboard')->assertOk();
+    }
+
+    public function test_staff_login_redirects_to_scanner_and_logout_invalidates_access(): void
+    {
+        $staff = \App\Models\User::factory()->create(['role' => 'staff']);
+        $this->withSession(['url.intended' => route('dashboard')])
+            ->post('/admin/login', ['email' => $staff->email, 'password' => 'password'])
+            ->assertRedirect(route('scanner'));
+
+        $this->post('/admin/logout')->assertRedirect(route('login'));
+        $this->get('/admin/scanner')->assertRedirect(route('login'));
     }
 
     public function test_stamp_changes_are_recorded_and_enforce_the_ten_stamp_limit(): void
     {
-        $staff=\App\Models\User::factory()->create();
+        $staff=\App\Models\User::factory()->create(['role'=>'admin']);
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0001','full_name'=>'Test Customer']);
-        $this->actingAs($staff)->postJson("/admin/customers/{$customer->id}/stamp",['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
+        $this->actingAs($staff);
+        $this->confirmStamp($customer->id)->assertOk();
         $cycle=\App\Models\StampCycle::where('customer_id',$customer->id)->where('cycle_number',1)->firstOrFail();
         $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'stamp_cycle_id'=>$cycle->id,'quantity'=>1,'new_balance'=>1]);
         $this->assertDatabaseHas('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>1,'active_stamp_count'=>1]);
         $customer->update(['active_stamps'=>10]);
-        $this->postJson("/admin/customers/{$customer->id}/stamp",['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertUnprocessable();
+        $this->postJson("/admin/customers/{$customer->id}/stamp/pending")->assertUnprocessable();
         $this->assertSame(10,$customer->fresh()->active_stamps);
+    }
+
+    public function test_stamp_addition_is_pending_until_done_confirms_it(): void
+    {
+        Mail::fake();
+        $staff = \App\Models\User::factory()->create();
+        $customer = \App\Models\Customer::create([
+            'customer_code' => 'ORN-PEND01', 'full_name' => 'Pending Stamp',
+            'first_name' => 'Pending', 'email' => 'pending@example.com',
+        ]);
+
+        $this->actingAs($staff);
+        $pending = $this->postJson("/admin/customers/{$customer->id}/stamp/pending")
+            ->assertOk()->assertJsonPath('pending', true);
+
+        $this->assertSame(0, $customer->fresh()->active_stamps);
+        $this->assertDatabaseCount('stamp_transactions', 0);
+        $this->assertDatabaseCount('customer_email_notifications', 0);
+        Mail::assertNothingQueued();
+
+        $this->postJson("/admin/customers/{$customer->id}/stamp/cancel")->assertOk();
+        $this->postJson("/admin/customers/{$customer->id}/stamp/confirm", [
+            'confirmation_token' => $pending->json('confirmation_token'),
+        ])->assertStatus(409);
+        $this->assertSame(0, $customer->fresh()->active_stamps);
+        $this->assertDatabaseCount('stamp_transactions', 0);
+        Mail::assertNothingQueued();
+    }
+
+    public function test_confirmation_commits_one_stamp_and_only_then_queues_stamp_email(): void
+    {
+        Mail::fake();
+        $staff = \App\Models\User::factory()->create();
+        $customer = \App\Models\Customer::create([
+            'customer_code' => 'ORN-PEND02', 'full_name' => 'Confirmed Stamp',
+            'first_name' => 'Confirmed', 'email' => 'confirmed@example.com',
+        ]);
+        $this->actingAs($staff);
+        $pending = $this->postJson("/admin/customers/{$customer->id}/stamp/pending")->assertOk();
+        Mail::assertNothingQueued();
+
+        $payload = ['confirmation_token' => $pending->json('confirmation_token')];
+        $this->postJson("/admin/customers/{$customer->id}/stamp/confirm", $payload)
+            ->assertOk()->assertJsonPath('customer.stamps', 1);
+        $this->postJson("/admin/customers/{$customer->id}/stamp/confirm", $payload)->assertStatus(409);
+
+        $this->assertSame(1, $customer->fresh()->active_stamps);
+        $this->assertDatabaseCount('stamp_transactions', 1);
+        Mail::assertQueued(CustomerLifecycleMail::class, fn ($mail) => $mail->notificationType === 'stamp_updated' && $mail->stampCount === 1);
+    }
+
+    public function test_failed_pending_stamp_confirmation_does_not_change_balance_or_history(): void
+    {
+        Mail::fake();
+        $staff = \App\Models\User::factory()->create();
+        $customer = \App\Models\Customer::create(['customer_code' => 'ORN-PEND03', 'full_name' => 'Failed Confirm', 'active_stamps' => 9]);
+        $this->actingAs($staff);
+        $pending = $this->postJson("/admin/customers/{$customer->id}/stamp/pending")->assertOk();
+
+        $customer->update(['active_stamps' => 10]);
+        $this->postJson("/admin/customers/{$customer->id}/stamp/confirm", [
+            'confirmation_token' => $pending->json('confirmation_token'),
+        ])->assertUnprocessable();
+
+        $this->assertSame(10, $customer->fresh()->active_stamps);
+        $this->assertDatabaseCount('stamp_transactions', 0);
+        Mail::assertNothingQueued();
+    }
+
+    public function test_add_stamp_cannot_be_committed_through_the_legacy_immediate_endpoint(): void
+    {
+        $staff = \App\Models\User::factory()->create();
+        $customer = \App\Models\Customer::create(['customer_code' => 'ORN-PEND04', 'full_name' => 'Guarded Add']);
+
+        $this->actingAs($staff)->postJson("/admin/customers/{$customer->id}/stamp", [
+            'action' => 'add', 'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
+        ])->assertUnprocessable();
+
+        $this->assertSame(0, $customer->fresh()->active_stamps);
+        $this->assertDatabaseCount('stamp_transactions', 0);
     }
 
     public function test_staff_can_void_one_stamp_without_a_reason(): void
     {
-        $staff=\App\Models\User::factory()->create();
+        $staff=\App\Models\User::factory()->create(['role'=>'admin']);
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0005','full_name'=>'Void Customer','active_stamps'=>2]);
         $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'void','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk()->assertJsonPath('customer.stamps',1)->assertJsonPath('message','Stamp Voided: 1/10');
         $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'stamp_voided','quantity'=>1,'previous_balance'=>2,'new_balance'=>1,'reason'=>null]);
@@ -53,11 +156,18 @@ class ExampleTest extends TestCase
 
     public function test_reward_cycle_keeps_rewards_and_resets_only_after_coffee_redemption(): void
     {
-        $staff=\App\Models\User::factory()->create();
+        $staff=\App\Models\User::factory()->create(['role'=>'admin']);
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0002','full_name'=>'Reward Customer','active_stamps'=>10]);
         $token=$customer->qr_token;
         $this->actingAs($staff)->postJson("/admin/customers/{$customer->id}/redeem",['reward'=>'Free Coffee'])->assertUnprocessable();
+        $this->assertSame(10,$customer->fresh()->active_stamps);
+        $this->assertSame(1,$customer->fresh()->cycle_number);
+        $this->assertSame(0,$customer->redemptions()->count());
         $this->postJson("/admin/customers/{$customer->id}/redeem",['reward'=>'Free Upsize'])->assertOk();
+        $this->assertSame(10,$customer->fresh()->active_stamps,'Free Upsize must not reset the active stamp count.');
+        $this->postJson("/admin/customers/{$customer->id}/redeem",['reward'=>'Free Upsize'])->assertUnprocessable();
+        $this->assertSame(10,$customer->fresh()->active_stamps);
+        $this->assertSame(1,$customer->redemptions()->count());
         $this->postJson("/admin/customers/{$customer->id}/redeem",['reward'=>'Free Coffee'])->assertOk();
         $this->assertSame(0,$customer->fresh()->active_stamps);
         $this->assertSame(2,$customer->fresh()->cycle_number);
@@ -71,9 +181,92 @@ class ExampleTest extends TestCase
         $this->assertDatabaseHas('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>2,'status'=>'active','active_stamp_count'=>0]);
     }
 
+    public function test_customer_can_continue_with_same_permanent_qr_after_coffee_redemption_and_history_is_preserved(): void
+    {
+        $this->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class);
+        Mail::fake();
+        $staff=\App\Models\User::factory()->create();
+        $qr='permanent-qr-after-coffee';
+        $customer=\App\Models\Customer::create([
+            'customer_code'=>'ORN-QRREUSE','full_name'=>'QR Reuse Customer','first_name'=>'QR','last_name'=>'Reuse',
+            'email'=>'qr-reuse@example.com','active_stamps'=>10,'cycle_number'=>1,
+            'qr_secret'=>$qr,'qr_token_hash'=>hash('sha256',$qr),
+        ]);
+        $cycle=$customer->cycles()->create(['cycle_number'=>1,'active_stamp_count'=>10,'started_at'=>now(),'status'=>'active']);
+        $customer->transactions()->create([
+            'staff_id'=>$staff->id,'stamp_cycle_id'=>$cycle->id,'transaction_type'=>'stamp_added',
+            'quantity'=>1,'previous_balance'=>9,'new_balance'=>10,'reason'=>null,
+            'idempotency_key'=>(string)\Illuminate\Support\Str::uuid(),'cycle_number'=>1,
+        ]);
+
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Upsize'])->assertOk();
+        $this->assertSame(10,$customer->fresh()->active_stamps);
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee'])->assertOk();
+        $this->assertSame($qr,$customer->fresh()->qr_secret);
+        $this->assertSame(hash('sha256',$qr),$customer->fresh()->qr_token_hash);
+
+        $scanned=$this->getJson('/admin/scan/'.$qr)->assertOk()->assertJsonPath('stamps',0);
+        $this->confirmStamp((int) $scanned->json('id'))->assertOk()->assertJsonPath('customer.stamps',1);
+        for ($i=0; $i<4; $i++) {
+            $this->confirmStamp($customer->id)->assertOk();
+        }
+        $this->getJson('/admin/scan/'.$qr)->assertOk()->assertJsonPath('stamps',5)->assertJsonPath('upsize',true);
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Upsize'])->assertOk();
+        $this->assertSame(5,$customer->fresh()->active_stamps);
+        for ($i=0; $i<4; $i++) {
+            $this->confirmStamp($customer->id)->assertOk();
+        }
+        $this->getJson('/admin/scan/'.$qr)->assertOk()->assertJsonPath('stamps',9)->assertJsonPath('coffee',false);
+        $this->confirmStamp($customer->id)->assertOk();
+        $this->getJson('/admin/scan/'.$qr)->assertOk()->assertJsonPath('stamps',10)->assertJsonPath('coffee',true);
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee'])->assertOk();
+        $this->assertSame(3,$customer->fresh()->cycle_number);
+        $this->assertSame(0,$customer->fresh()->active_stamps);
+        $nextCycleScan=$this->getJson('/admin/scan/'.$qr)->assertOk()->assertJsonPath('stamps',0);
+        $this->confirmStamp((int) $nextCycleScan->json('id'))->assertOk()->assertJsonPath('customer.stamps',1);
+
+        $this->assertSame(1,$customer->fresh()->active_stamps);
+        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'stamp_added','previous_balance'=>9,'new_balance'=>10,'cycle_number'=>1]);
+        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'cycle_reset','previous_balance'=>10,'new_balance'=>0,'cycle_number'=>1]);
+        $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'stamp_added','previous_balance'=>0,'new_balance'=>1,'cycle_number'=>2]);
+        $this->assertDatabaseHas('reward_redemptions',['customer_id'=>$customer->id,'reward_name'=>'Free Upsize','cycle_number'=>1]);
+        $this->assertDatabaseHas('reward_redemptions',['customer_id'=>$customer->id,'reward_name'=>'Free Coffee','cycle_number'=>1]);
+        $this->assertSame(14,$customer->transactions()->count());
+        $this->assertSame(4,$customer->redemptions()->count());
+
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee'])->assertUnprocessable();
+        $this->assertSame(1,$customer->fresh()->active_stamps);
+        $this->assertSame(2,$customer->transactions()->where('transaction_type','cycle_reset')->count());
+        $this->assertSame(4,$customer->redemptions()->count());
+    }
+
+    public function test_failed_coffee_reset_rolls_back_redemption_cycle_and_email(): void
+    {
+        Mail::fake();
+        $staff=\App\Models\User::factory()->create();
+        $customer=\App\Models\Customer::create(['customer_code'=>'ORN-ROLLBK','full_name'=>'Rollback Coffee','first_name'=>'Rollback','email'=>'rollback-coffee@example.com','active_stamps'=>10]);
+        $customer->cycles()->create(['cycle_number'=>1,'active_stamp_count'=>10,'started_at'=>now(),'status'=>'active']);
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Upsize'])->assertOk();
+        DB::statement("CREATE TRIGGER fail_cycle_reset BEFORE INSERT ON stamp_transactions WHEN NEW.transaction_type = 'cycle_reset' BEGIN SELECT RAISE(ABORT, 'simulated reset failure'); END");
+        $this->withoutExceptionHandling();
+
+        try {
+            $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee']);
+            $this->fail('The simulated cycle reset database failure should escape the transaction.');
+        } catch (\Illuminate\Database\QueryException) {
+            $this->assertSame(10,$customer->fresh()->active_stamps);
+            $this->assertSame(1,$customer->fresh()->cycle_number);
+            $this->assertDatabaseMissing('stamp_cycles',['customer_id'=>$customer->id,'cycle_number'=>2]);
+            $this->assertSame(1,$customer->redemptions()->count());
+            $this->assertSame(0,$customer->transactions()->where('transaction_type','cycle_reset')->count());
+            $this->assertDatabaseMissing('customer_email_notifications',['event_key'=>'reward-redeemed:2']);
+            Mail::assertQueued(CustomerLifecycleMail::class,1);
+        }
+    }
+
     public function test_customer_profile_and_activity_pages_render(): void
     {
-        $staff=\App\Models\User::factory()->create();
+        $staff=\App\Models\User::factory()->create(['role'=>'admin']);
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0003','full_name'=>'Profile Customer','active_stamps'=>10,'qr_secret'=>'private-profile-scan-token']);
         $customer->transactions()->create(['staff_id'=>$staff->id,'transaction_type'=>'stamp_added','quantity'=>1,'previous_balance'=>9,'new_balance'=>10,'reason'=>null,'idempotency_key'=>(string)\Illuminate\Support\Str::uuid(),'cycle_number'=>1]);
         $customer->redemptions()->create(['staff_id'=>$staff->id,'cycle_number'=>1,'reward_name'=>'Free Upsize','redeemed_at'=>now()]);
@@ -90,7 +283,7 @@ class ExampleTest extends TestCase
 
     public function test_customer_profile_shows_an_empty_history_only_when_no_activity_exists(): void
     {
-        $staff=\App\Models\User::factory()->create();
+        $staff=\App\Models\User::factory()->create(['role'=>'admin']);
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMPTY1','full_name'=>'Empty Profile']);
         $this->actingAs($staff)->get("/admin/customers/{$customer->id}")->assertOk()
             ->assertSee('No stamp transactions or reward redemptions have been recorded.');
@@ -103,38 +296,132 @@ class ExampleTest extends TestCase
 
     public function test_dashboard_reward_status_checks_the_current_stamp_cycle(): void
     {
-        $staff=\App\Models\User::factory()->create();
+        $staff=\App\Models\User::factory()->create(['role'=>'admin']);
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0004','full_name'=>'Dashboard Customer','active_stamps'=>6]);
         $customer->redemptions()->create(['staff_id'=>$staff->id,'cycle_number'=>1,'reward_name'=>'Free Upsize','redeemed_at'=>now()]);
         $this->actingAs($staff)->get('/admin/dashboard')->assertOk()->assertSee('Upsize redeemed');
     }
 
-    public function test_staff_creation_has_been_removed_from_settings(): void
+    public function test_settings_are_admin_only_and_staff_creation_remains_unavailable(): void
     {
         $staff=\App\Models\User::factory()->create(['role'=>'staff']);
-        $this->actingAs($staff)->get('/admin/settings')->assertOk()->assertDontSee('Create staff access');
+        $this->actingAs($staff)->get('/admin/settings')->assertForbidden();
         $this->actingAs($staff)->post('/admin/settings/staff',[])->assertNotFound();
+        $this->actingAs(\App\Models\User::factory()->create(['role'=>'admin']))->get('/admin/settings')->assertOk()->assertDontSee('Create staff access');
+    }
+
+    public function test_staff_can_use_scanner_but_cannot_access_admin_customer_pages(): void
+    {
+        $staff = \App\Models\User::factory()->create(['role' => 'staff']);
+        $qr = 'staff-authorized-qr-token';
+        $customer = \App\Models\Customer::create([
+            'customer_code' => 'ORN-AUTH01', 'full_name' => 'Role Boundary',
+            'qr_secret' => $qr, 'qr_token_hash' => hash('sha256', $qr),
+        ]);
+        $this->actingAs($staff);
+
+        $this->get('/admin/scanner')->assertOk();
+        $this->getJson('/admin/scan/'.$qr)->assertOk();
+        $this->get('/admin/dashboard')->assertForbidden();
+        $this->get('/admin/customers')->assertForbidden();
+        $this->get('/admin/customers/'.$customer->id)->assertForbidden();
+        $this->get('/admin/activity')->assertForbidden();
+        $this->get('/admin/settings')->assertForbidden();
+        $this->get('/admin/notifications/failed')->assertForbidden();
+    }
+
+    public function test_unauthenticated_staff_operations_and_admin_posts_are_blocked(): void
+    {
+        $customer = \App\Models\Customer::create(['customer_code' => 'ORN-AUTH02', 'full_name' => 'Anonymous Access']);
+        $this->postJson('/admin/customers/'.$customer->id.'/stamp/pending')->assertUnauthorized();
+        $this->postJson('/admin/customers/'.$customer->id.'/stamp/confirm', ['confirmation_token' => (string) \Illuminate\Support\Str::uuid()])->assertUnauthorized();
+        $this->postJson('/admin/customers/'.$customer->id.'/stamp/cancel')->assertUnauthorized();
+        $this->postJson('/admin/customers/'.$customer->id.'/stamp', ['action' => 'void', 'idempotency_key' => (string) \Illuminate\Support\Str::uuid()])->assertUnauthorized();
+        $this->postJson('/admin/customers/'.$customer->id.'/redeem', ['reward' => 'Free Upsize'])->assertUnauthorized();
+        $this->post('/admin/notifications/1/retry')->assertRedirect(route('login'));
+        $this->post('/admin/notifications/1/resume')->assertRedirect(route('login'));
+        $this->assertSame(0, $customer->fresh()->active_stamps);
+        $this->assertDatabaseCount('stamp_transactions', 0);
+    }
+
+    public function test_security_headers_and_csp_nonce_are_present_without_inline_script_exceptions(): void
+    {
+        $response = $this->get('/join')->assertOk();
+        $csp = $response->headers->get('Content-Security-Policy');
+
+        $this->assertNotNull($csp);
+        $this->assertStringContainsString("script-src 'self' 'nonce-", $csp);
+        $this->assertStringContainsString("frame-ancestors 'none'", $csp);
+        $this->assertStringContainsString("camera=(self)", $response->headers->get('Permissions-Policy'));
+        $this->assertSame('nosniff', $response->headers->get('X-Content-Type-Options'));
+        $this->assertSame('DENY', $response->headers->get('X-Frame-Options'));
+        $this->assertSame('no-referrer', $response->headers->get('Referrer-Policy'));
+        $this->assertStringNotContainsString("script-src 'self' 'unsafe-inline'", $csp);
+        $this->assertStringContainsString('nonce=', $response->getContent());
+    }
+
+    public function test_runtime_cookie_configuration_supports_secure_httponly_lax_sessions(): void
+    {
+        config(['session.secure' => true, 'session.http_only' => true, 'session.same_site' => 'lax']);
+        $response = $this->get('/admin/login')->assertOk();
+        $cookies = implode("\n", $response->headers->all('Set-Cookie'));
+
+        $this->assertStringContainsString('secure', strtolower($cookies));
+        $this->assertStringContainsString('httponly', strtolower($cookies));
+        $this->assertStringContainsString('samesite=lax', strtolower($cookies));
+
+        $blueprint = file_get_contents(base_path('render.yaml'));
+        $this->assertStringContainsString("- key: SESSION_SECURE_COOKIE\n        value: \"true\"", $blueprint);
+        $this->assertStringContainsString("- key: APP_KEY\n        sync: false", $blueprint);
+        $this->assertStringNotContainsString('generateValue: true', $blueprint);
+    }
+
+    public function test_login_route_is_rate_limited(): void
+    {
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $this->post('/admin/login', ['email' => 'unknown@example.com', 'password' => 'invalid-password'])
+                ->assertSessionHasErrors('email');
+        }
+
+        $this->post('/admin/login', ['email' => 'unknown@example.com', 'password' => 'invalid-password'])
+            ->assertTooManyRequests();
+    }
+
+    public function test_production_hsts_is_added_only_to_secure_requests(): void
+    {
+        config(['app.env' => 'production']);
+        $middleware = new \App\Http\Middleware\SecurityHeaders();
+        $secure = $middleware->handle(\Illuminate\Http\Request::create('https://orion.example/'), fn () => new \Illuminate\Http\Response('ok'));
+        $insecure = $middleware->handle(\Illuminate\Http\Request::create('http://orion.example/'), fn () => new \Illuminate\Http\Response('ok'));
+
+        $this->assertSame('max-age=31536000', $secure->headers->get('Strict-Transport-Security'));
+        $this->assertNull($insecure->headers->get('Strict-Transport-Security'));
+        $this->assertStringContainsString('upgrade-insecure-requests', $secure->headers->get('Content-Security-Policy'));
+        $this->assertStringNotContainsString('upgrade-insecure-requests', $insecure->headers->get('Content-Security-Policy'));
     }
 
     public function test_admin_and_staff_stamp_actions_always_apply_one_stamp_and_record_quantity(): void
     {
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0010','full_name'=>'Bulk Stamp Customer']);
         $admin=\App\Models\User::factory()->create(['role'=>'admin']);
-        $this->actingAs($admin)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','amount'=>8,'idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk()->assertJsonPath('customer.stamps',1)->assertJsonPath('message','Stamp Added: 1/10');
+        $this->actingAs($admin);
+        $this->confirmStamp($customer->id)->assertOk()->assertJsonPath('customer.stamps',1)->assertJsonPath('message','Stamp Added: 1/10');
         $this->assertDatabaseHas('stamp_transactions',['customer_id'=>$customer->id,'transaction_type'=>'stamp_added','quantity'=>1,'previous_balance'=>0,'new_balance'=>1]);
         $customer2=\App\Models\Customer::create(['customer_code'=>'ORN-0011','full_name'=>'Staff Stamp Customer']);
         $staff=\App\Models\User::factory()->create(['role'=>'staff']);
-        $this->actingAs($staff)->postJson('/admin/customers/'.$customer2->id.'/stamp',['action'=>'add','amount'=>8,'idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk()->assertJsonPath('customer.stamps',1);
+        $this->actingAs($staff);
+        $this->confirmStamp($customer2->id)->assertOk()->assertJsonPath('customer.stamps',1);
     }
 
     public function test_repeated_stamp_submission_with_same_idempotency_key_creates_one_transaction(): void
     {
         $staff=\App\Models\User::factory()->create();
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-0012','full_name'=>'Idempotent Customer']);
-        $key=(string)\Illuminate\Support\Str::uuid();
-        $payload=['action'=>'add','idempotency_key'=>$key];
-        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',$payload)->assertOk();
-        $this->postJson('/admin/customers/'.$customer->id.'/stamp',$payload)->assertOk();
+        $this->actingAs($staff);
+        $pending=$this->postJson('/admin/customers/'.$customer->id.'/stamp/pending')->assertOk();
+        $payload=['confirmation_token'=>$pending->json('confirmation_token')];
+        $this->postJson('/admin/customers/'.$customer->id.'/stamp/confirm',$payload)->assertOk();
+        $this->postJson('/admin/customers/'.$customer->id.'/stamp/confirm',$payload)->assertStatus(409);
         $this->assertSame(1,$customer->fresh()->active_stamps);
         $this->assertDatabaseCount('stamp_transactions',1);
     }
@@ -152,19 +439,18 @@ class ExampleTest extends TestCase
         $staff=\App\Models\User::factory()->create();
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMAIL1','full_name'=>'Stamp Email','first_name'=>'Stamp','email'=>'stamp@example.com','active_stamps'=>4]);
         $customer->cycles()->create(['cycle_number'=>1,'active_stamp_count'=>4,'started_at'=>now(),'status'=>'active']);
-        $addKey=(string)\Illuminate\Support\Str::uuid();
-        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>$addKey])->assertOk();
+        $this->actingAs($staff);
+        $this->confirmStamp($customer->id)->assertOk();
         Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='stamp_updated'&&$mail->stampCount===5);
         Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='reward_unlocked'&&$mail->rewardName==='Free Upsize');
         $this->assertSame(5,$customer->fresh()->active_stamps);
-        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>$addKey])->assertOk();
         Mail::assertQueued(CustomerLifecycleMail::class,2);
         $this->assertDatabaseCount('stamp_transactions',1);
         $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'void','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
         Mail::assertQueued(CustomerLifecycleMail::class,2);
         $customer->update(['active_stamps'=>9]);
         $customer->cycles()->where('cycle_number',1)->update(['active_stamp_count'=>9]);
-        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
+        $this->confirmStamp($customer->id)->assertOk();
         Mail::assertQueued(CustomerLifecycleMail::class,4);
         $this->assertSame(10,$customer->fresh()->active_stamps);
         Mail::assertQueued(CustomerLifecycleMail::class,fn($mail)=>$mail->notificationType==='stamp_updated'&&$mail->stampCount===10);
@@ -177,7 +463,7 @@ class ExampleTest extends TestCase
         Mail::fake();
         $staff=\App\Models\User::factory()->create();
         $customer=\App\Models\Customer::create(['customer_code'=>'ORN-EMAIL2','full_name'=>'Reward Email','first_name'=>'Reward','email'=>'reward@example.com','active_stamps'=>10]);
-        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertUnprocessable();
+        $this->actingAs($staff)->postJson('/admin/customers/'.$customer->id.'/stamp/pending')->assertUnprocessable();
         $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Coffee'])->assertUnprocessable();
         Mail::assertNothingQueued();
         $this->postJson('/admin/customers/'.$customer->id.'/redeem',['reward'=>'Free Upsize'])->assertOk();
@@ -745,12 +1031,14 @@ class ExampleTest extends TestCase
         $this->get($response->headers->get('Location'))->assertOk()->assertSee('Get your loyalty card');
         preg_match('~/welcome/([^/?]+)~',$response->headers->get('Location'),$matches);
         $card=$this->get('/card/'.$matches[1])->assertOk()->assertSee('Ava Santos')->assertSee('MEMBER ID')->assertSee('Your permanent personal loyalty QR code')->assertSee('CURRENT CARD')->assertSee('Free Upsize')->assertSee('Free Coffee')->assertSee('PLEASE SHOW THIS QR TO OUR TEAM AT THE COUNTER.');
+        $card->assertSee('integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA=="', false);
+        $this->assertNotNull($card->headers->get('Content-Security-Policy'));
         $this->assertSame(10,substr_count($card->getContent(),'class="stamp-dot'));
         $this->assertStringContainsString('no-store',$card->headers->get('Cache-Control'));
         $staff=\App\Models\User::factory()->create();
         $this->getJson('/admin/scan/'.$customer->qr_secret)->assertUnauthorized();
         $this->actingAs($staff)->getJson('/admin/scan/'.$customer->qr_secret)->assertOk()->assertJsonPath('code',$customer->customer_code);
-        $this->postJson('/admin/customers/'.$customer->id.'/stamp',['action'=>'add','idempotency_key'=>(string)\Illuminate\Support\Str::uuid()])->assertOk();
+        $this->confirmStamp($customer->id)->assertOk();
         $this->getJson('/card/'.$matches[1].'/status')->assertOk()->assertJsonPath('stamps',1)->assertJsonPath('upsize',false);
         $this->get('/card/not-a-valid-token')->assertNotFound();
         $this->withoutMiddleware(\Illuminate\Routing\Middleware\ThrottleRequests::class);
@@ -815,8 +1103,11 @@ class ExampleTest extends TestCase
     public function test_admin_scanner_is_qr_only_and_has_camera_retry_and_controls(): void
     {
         $staff=\App\Models\User::factory()->create();
-        $this->actingAs($staff)->get('/admin/scanner')->assertOk()->assertSee('Stop scanner')->assertSee('Retry camera')->assertDontSee('Find a customer')->assertDontSee('Name or ORN-0001')->assertDontSee('Reason for voiding')->assertDontSee('Add drinks')->assertSee('ADD STAMP (+)')->assertSee('VOID STAMP (-)');
+        $this->actingAs($staff)->get('/admin/scanner')->assertOk()->assertSee('Stop scanner')->assertSee('Retry camera')->assertDontSee('Dashboard')->assertDontSee('Customers')->assertDontSee('Stamp activity')->assertDontSee('Settings')->assertDontSee('Email recovery')->assertDontSee('Find a customer')->assertDontSee('Name or ORN-0001')->assertDontSee('Reason for voiding')->assertDontSee('Add drinks')->assertSee('ADD STAMP (+)')->assertSee('VOID STAMP (-)');
         $this->assertStringContainsString("'Start scanner'", file_get_contents(public_path('js/scanner.js')));
-        $this->withServerVariables(['HTTP_X_FORWARDED_PROTO'=>'https'])->actingAs($staff)->get('/admin/scanner')->assertSee('https://localhost/admin/scan');
+        $scannerResponse = $this->withServerVariables(['HTTP_X_FORWARDED_PROTO'=>'https', 'HTTP_X_FORWARDED_HOST'=>'attacker.example'])->actingAs($staff)->get('/admin/scanner')->assertOk()
+            ->assertSee('https://localhost/admin/scan')
+            ->assertSee('integrity="sha512-r6rDA7W6ZeQhvl8S7yRVQUKVHdexq+GAlNkNNqVC7YyIV+NwqCTJe2hDWCiffTyRNOeGEzRRJ9ifvRm/HCzGYg=="', false);
+        $this->assertStringNotContainsString('attacker.example', $scannerResponse->getContent(), 'Untrusted forwarded host must not change generated URLs.');
     }
 }

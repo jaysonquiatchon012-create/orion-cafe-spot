@@ -15,7 +15,7 @@
         <div class="flash" role="status">{{ session('success') }}</div>
     @endif
     @if (session('error'))
-        <div class="flash" role="alert" style="background:#fff0ec;color:#a63e27">{{ session('error') }}</div>
+        <div class="flash flash-error" role="alert">{{ session('error') }}</div>
     @endif
 
     <section class="panel">

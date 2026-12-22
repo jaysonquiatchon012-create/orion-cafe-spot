@@ -113,8 +113,9 @@
                 ? `<button type="button" class="badge reward redeem-button" data-reward="${name}">Redeem ${name}</button>`
                 : `<span class="badge collecting">${redeemed ? `${name} redeemed` : `${name} at ${threshold} stamps`}</span>`
         ).join('');
-        $('#add-stamp').disabled = transactionBusy || current.status !== 'active' || current.stamps >= 10;
-        $('#void-stamp').disabled = transactionBusy || current.status !== 'active' || current.stamps <= 0;
+        $('#add-stamp').textContent = 'ADD STAMP (+)';
+        $('#add-stamp').disabled = transactionBusy || current.pendingStamp || current.status !== 'active' || current.stamps >= 10;
+        $('#void-stamp').disabled = transactionBusy || current.pendingStamp || current.status !== 'active' || current.stamps <= 0;
         $('#finish-action').disabled = transactionBusy;
     }
 
@@ -188,9 +189,36 @@
         }
     }
 
+    async function prepareStamp() {
+        if (transactionBusy || !current || current.pendingStamp || current.stamps >= 10 || current.status !== 'active') return;
+        transactionBusy = true;
+        $('#modal-error').textContent = '';
+        $('#action-feedback').textContent = 'Preparing a stamp for confirmation...';
+        renderCustomer();
+        try {
+            const response = await fetch(config.stampBase + '/' + current.id + '/stamp/pending', {
+                method: 'POST',
+                headers: { Accept: 'application/json', 'X-CSRF-TOKEN': config.csrf }
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.message || 'Could not prepare this stamp.');
+            current.pendingStamp = true;
+            current.pendingConfirmationToken = data.confirmation_token;
+            $('#action-feedback').textContent = 'Stamp pending. Click Done – Another Scan to confirm and save it, or close this card to cancel.';
+        } catch (error) {
+            $('#modal-error').textContent = error?.message || 'Could not prepare this stamp.';
+            $('#action-feedback').textContent = 'No stamp has been saved.';
+        } finally {
+            transactionBusy = false;
+            renderCustomer();
+        }
+    }
+
     async function redeem(event) {
         const reward = event.target.dataset.reward;
         if (!reward || transactionBusy) return;
+        const customerName = current?.name || 'this customer';
+        if (!window.confirm(`Confirm redeeming ${reward} for ${customerName}?`)) return;
         transactionBusy = true;
         renderCustomer();
         try {
@@ -213,18 +241,63 @@
         }
     }
 
+    async function finishAction() {
+        if (transactionBusy || !current) return;
+        if (!current.pendingStamp) {
+            closeCustomer();
+            return;
+        }
+
+        transactionBusy = true;
+        $('#modal-error').textContent = '';
+        $('#action-feedback').textContent = 'Confirming and saving the pending stamp...';
+        renderCustomer();
+        try {
+            const response = await fetch(config.stampBase + '/' + current.id + '/stamp/confirm', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': config.csrf },
+                body: JSON.stringify({ confirmation_token: current.pendingConfirmationToken })
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.message || 'Stamp confirmation failed.');
+            current = data.customer;
+            transactionBusy = false;
+            toast(data.message);
+            closeCustomer();
+        } catch (error) {
+            $('#modal-error').textContent = error?.message || 'Stamp confirmation failed.';
+            $('#action-feedback').textContent = 'The pending stamp was not confirmed. You can retry or close this card to cancel.';
+        } finally {
+            transactionBusy = false;
+            if (!modal.hidden) renderCustomer();
+        }
+    }
+
+    function discardPendingStamp(keepalive = false) {
+        if (!current?.pendingStamp) return;
+        const customerId = current.id;
+        current.pendingStamp = false;
+        current.pendingConfirmationToken = null;
+        fetch(config.stampBase + '/' + customerId + '/stamp/cancel', {
+            method: 'POST',
+            headers: { Accept: 'application/json', 'X-CSRF-TOKEN': config.csrf },
+            keepalive
+        }).catch(() => {});
+    }
+
     function closeCustomer() {
         if (transactionBusy) return;
+        discardPendingStamp();
         modal.hidden = true;
         current = null;
         $('#modal-error').textContent = '';
         if (wantedScanning) startScanner();
     }
 
-    $('#add-stamp').addEventListener('click', () => transact('add'));
+    $('#add-stamp').addEventListener('click', prepareStamp);
     $('#void-stamp').addEventListener('click', () => transact('void'));
     $('#card-rewards').addEventListener('click', redeem);
-    $('#finish-action').addEventListener('click', closeCustomer);
+    $('#finish-action').addEventListener('click', finishAction);
     $('#close-card').addEventListener('click', closeCustomer);
     modal.addEventListener('click', (event) => {
         if (event.target === modal) closeCustomer();
@@ -241,7 +314,7 @@
         }
     });
     retryButton.addEventListener('click', startScanner);
-    window.addEventListener('pagehide', () => { pageHidden = true; stopScanner(); });
+    window.addEventListener('pagehide', () => { pageHidden = true; discardPendingStamp(true); stopScanner(); });
     window.addEventListener('pageshow', () => {
         pageHidden = false;
         if (wantedScanning && modal.hidden && !scanning) startScanner();
